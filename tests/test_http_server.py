@@ -109,10 +109,17 @@ def test_http_app_health_bearer_auth_and_streamable_mcp_tools() -> None:
     app = build_http_app(mcp, settings)
 
     with TestClient(app) as client:
-        # /health must succeed without authentication for container probes
-        health = client.get("/health")
-        assert health.status_code == 200
-        assert health.json() == {"status": "ok", "service": "stmik-mi-lms-mcp"}
+        # / and /health must succeed without authentication for container/PaaS probes
+        for probe_path in ("/", "/health"):
+            health = client.get(probe_path)
+            assert health.status_code == 200
+            assert health.json() == {"status": "ok", "service": "stmik-mi-lms-mcp"}
+            head_resp = client.head(probe_path)
+            assert head_resp.status_code == 200
+
+        # Non-GET/HEAD requests on / still require Bearer token
+        post_root = client.post("/", json={})
+        assert post_root.status_code == 401
 
         # Missing or wrong Bearer token must return 401
         init_payload = {

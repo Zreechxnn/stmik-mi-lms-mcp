@@ -22,7 +22,6 @@ ENV PYTHONUNBUFFERED=1 \
     PATH="/app/.venv/bin:$PATH" \
     MCP_TRANSPORT=streamable-http \
     MCP_HOST=0.0.0.0 \
-    MCP_PORT=8000 \
     MCP_PATH=/mcp \
     LMS_DOWNLOAD_DIR=/data/downloads \
     LMS_SESSION_PATH=/data/session.json

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
@@ -691,9 +692,10 @@ async def lms_record_attendance(
     )
 
 
+@mcp.custom_route("/", methods=["GET"])
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(_request: Request) -> JSONResponse:
-    """Lightweight liveness probe for Docker and reverse-proxy health checks."""
+    """Lightweight liveness probe for Docker, Render, and reverse-proxy health checks."""
     return JSONResponse({"status": "ok", "service": "stmik-mi-lms-mcp"})
 
 
@@ -740,12 +742,25 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.path is not None:
         overrides["mcp_path"] = args.path
 
-    settings = Settings(**overrides)
-    if settings.mcp_transport == "stdio":
-        mcp.run(transport="stdio")
-        return
+    try:
+        settings = Settings(**overrides)
+        if settings.mcp_transport == "stdio":
+            mcp.run(transport="stdio")
+            return
 
-    app = build_http_app(mcp, settings)
+        app = build_http_app(mcp, settings)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from exc
+
+    print(
+        "Starting stmik-mi-lms-mcp "
+        f"(transport={settings.mcp_transport}, host={settings.mcp_host}, "
+        f"port={settings.mcp_port}, path={settings.mcp_path}, "
+        f"auth_enabled={bool(settings.mcp_auth_token)})",
+        file=sys.stderr,
+        flush=True,
+    )
     uvicorn.run(
         app,
         host=settings.mcp_host,

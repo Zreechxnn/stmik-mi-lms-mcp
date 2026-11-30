@@ -65,6 +65,14 @@ The container image uses a lightweight `python:3.12-slim` + `uv` build without F
 3. Expose port `8000` behind an **HTTPS reverse proxy** (Caddy, Nginx, Traefik, Cloudflare Tunnel, or your PaaS HTTPS ingress) so `Authorization: Bearer ...` and LMS payloads are encrypted in transit.
 4. Optional production hardening: set `MCP_ALLOWED_HOSTS` (e.g. `lms-mcp.example.com`) to enable DNS rebinding protection, and `MCP_STATELESS_HTTP=true` if deploying on multi-instance / serverless platforms.
 
+### Deploy on Render (Docker Web Service)
+
+- Repository includes [`render.yaml`](render.yaml) (`runtime: docker`, `healthCheckPath: /health`).
+- If creating a Web Service manually in Render:
+  1. Select **Language: Docker** (do not set `MCP_PORT`; Render injects `PORT` automatically and the server binds to it).
+  2. In **Environment Variables**, set **`MCP_AUTH_TOKEN`** (required, otherwise the container exits on startup), plus `LMS_EMAIL` and `LMS_PASSWORD` for automatic LMS login.
+  3. Set **Health Check Path** to `/health` (both `/` and `/health` return `200 OK` without exposing tool routes).
+
 ### Connecting Gemini / Antigravity to the Deployed URL
 
 - **Antigravity (`mcp_config.json`)**:

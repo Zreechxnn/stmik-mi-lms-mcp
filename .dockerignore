@@ -15,5 +15,6 @@ downloads/
 session.json
 tests/
 docker-compose.yml
+render.yaml
 Dockerfile
 .dockerignore

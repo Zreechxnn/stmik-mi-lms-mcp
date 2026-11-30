@@ -25,7 +25,7 @@ class BearerTokenAuthMiddleware:
         app: ASGIApp,
         *,
         expected_token: str,
-        public_paths: tuple[str, ...] = ("/health",),
+        public_paths: tuple[str, ...] = ("/", "/health"),
     ) -> None:
         if not expected_token:
             raise ValueError("expected_token must be a non-empty string.")
