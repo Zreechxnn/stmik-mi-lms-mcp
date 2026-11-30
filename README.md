@@ -67,11 +67,9 @@ The container image uses a lightweight `python:3.12-slim` + `uv` build without F
 
 ### Deploy on Render (Docker Web Service)
 
-- Repository includes [`render.yaml`](render.yaml) (`runtime: docker`, `healthCheckPath: /health`).
-- If creating a Web Service manually in Render:
-  1. Select **Language: Docker** (do not set `MCP_PORT`; Render injects `PORT` automatically and the server binds to it).
-  2. In **Environment Variables**, set **`MCP_AUTH_TOKEN`** (required, otherwise the container exits on startup), plus `LMS_EMAIL` and `LMS_PASSWORD` for automatic LMS login.
-  3. Set **Health Check Path** to `/health` (both `/` and `/health` return `200 OK` without exposing tool routes).
+1. Create a Web Service with **Language: Docker** pointing to this repository's `Dockerfile` (do not set `MCP_PORT`; Render injects `PORT` automatically and the server binds to it).
+2. In **Environment Variables**, set **`MCP_AUTH_TOKEN`** (required, otherwise the container exits on startup), plus `LMS_EMAIL` and `LMS_PASSWORD` for automatic LMS login.
+3. Set **Health Check Path** to `/health` (both `/` and `/health` return `200 OK` without exposing tool routes).
 
 ### Connecting Gemini / Antigravity to the Deployed URL
 

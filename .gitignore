@@ -8,3 +8,4 @@ build/
 downloads/
 data/
 session.json
+*.log
