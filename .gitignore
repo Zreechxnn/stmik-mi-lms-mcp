@@ -1,0 +1,10 @@
+.venv/
+.env
+*.egg-info/
+__pycache__/
+.pytest_cache/
+dist/
+build/
+downloads/
+data/
+session.json

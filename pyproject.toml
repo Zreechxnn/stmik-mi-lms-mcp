@@ -1,0 +1,35 @@
+[project]
+name = "stmik-mi-lms-mcp"
+version = "0.1.0"
+description = "MCP server connecting Antigravity to STMIK Mardira Indonesia LMS (lms.stmik-mi.ac.id)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28.0",
+    "mcp>=2.0.0",
+    "playwright>=1.50.0",
+    "pydantic>=2.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.24.0",
+    "respx>=0.22.0",
+]
+
+[project.scripts]
+stmik-mi-lms-mcp = "stmik_mi_lms_mcp:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/stmik_mi_lms_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
