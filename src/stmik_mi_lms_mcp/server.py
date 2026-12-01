@@ -695,7 +695,7 @@ async def lms_record_attendance(
 @mcp.custom_route("/", methods=["GET"])
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(_request: Request) -> JSONResponse:
-    """Lightweight liveness probe for Docker, Render, and reverse-proxy health checks."""
+    """Lightweight liveness probe for Vercel and reverse-proxy health checks."""
     return JSONResponse({"status": "ok", "service": "stmik-mi-lms-mcp"})
 
 
@@ -757,7 +757,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         "Starting stmik-mi-lms-mcp "
         f"(transport={settings.mcp_transport}, host={settings.mcp_host}, "
         f"port={settings.mcp_port}, path={settings.mcp_path}, "
-        f"auth_enabled={bool(settings.mcp_auth_token)})",
+        f"stateless={settings.mcp_stateless_http}, "
+        f"oauth_enabled={settings.oauth_enabled}, "
+        f"static_bearer_enabled={bool(settings.mcp_auth_token)})",
         file=sys.stderr,
         flush=True,
     )

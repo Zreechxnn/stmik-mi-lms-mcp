@@ -1,16 +1,18 @@
 # STMIK-MI LMS MCP Server
 
-Model Context Protocol (MCP) server for connecting Antigravity / Gemini to STMIK Mardira Indonesia's LMS (`https://lms.stmik-mi.ac.id/gate`).
+Model Context Protocol (MCP) server for connecting Antigravity, Gemini, and ChatGPT to STMIK Mardira Indonesia's LMS (`https://lms.stmik-mi.ac.id/gate`).
 
 ## Features
 
-- **Dual Transport**:
+- **Dual Transport & Serverless Support**:
   - Local **`stdio`** transport (default for desktop MCP clients).
-  - Remote **`streamable-http`** (`/mcp`) and **`sse`** (`/sse`) transports with Bearer-token authentication (`MCP_AUTH_TOKEN`) and `/health` probe for Docker / cloud deployment.
-- **Dual Authentication**:
-  - Interactive **Google OAuth SSO** via **Mozilla Firefox** (`lms_login_google`, desktop display only).
-  - Automatic/explicit **Email & Password** login (`lms_login_credentials`) via Laravel Sanctum CSRF + Inertia (recommended for Docker / headless deployments).
-  - Persistent local session cookies (`%LOCALAPPDATA%\stmik-mi-lms\session.json` locally, `/data/session.json` in Docker).
+  - Remote **`streamable-http`** (`/mcp`) and **`sse`** (`/sse`) transports, ready for **Vercel Python ASGI** (`app.py`) with `MCP_STATELESS_HTTP=true`.
+- **Dual HTTP Authentication**:
+  - **OAuth 2.1 + PKCE Proxy (Google Sign-In)** for **ChatGPT Web (Custom MCP Connector)** and **Gemini Web / Gemini Enterprise**, supporting both **Dynamic Client Registration (`/register`)** and optional **static `Client ID` / `Client Secret`** (`MCP_OAUTH_CLIENT_ID` / `MCP_OAUTH_CLIENT_SECRET`).
+  - **Static Bearer Token** (`MCP_AUTH_TOKEN`) supported simultaneously for **Antigravity** and **Gemini CLI**.
+- **LMS Authentication**:
+  - Interactive **Google OAuth SSO** via **Mozilla Firefox** (`lms_login_google`, desktop display with `--extra browser`).
+  - Automatic/explicit **Email & Password** login (`lms_login_credentials`) via Laravel Sanctum CSRF + Inertia (recommended for Vercel serverless).
 - **Student Read Tools**:
   - `lms_auth_status`, `lms_get_dashboard`, `lms_get_weekly_schedule`, `lms_list_classes`, `lms_get_class_detail`, `lms_get_exam_detail`, `lms_get_exam_submission`, `lms_enter_exam_room`, `lms_get_krs_history`, `lms_get_profile`, `lms_download_file`.
 - **Student Write Tools**:
@@ -18,13 +20,13 @@ Model Context Protocol (MCP) server for connecting Antigravity / Gemini to STMIK
 
 ## Local Setup (stdio)
 
-1. Copy `.env.example` to `.env` if you want optional email/password auto-login:
+1. Copy `.env.example` to `.env`:
    ```powershell
    Copy-Item .env.example .env
    ```
-2. Install dependencies:
+2. Install dependencies (include `--extra browser` if using Firefox Google SSO locally):
    ```powershell
-   uv sync --extra dev
+   uv sync --extra dev --extra browser
    ```
 3. Ensure Playwright Firefox is installed (if using `lms_login_google` locally):
    ```powershell
@@ -38,56 +40,83 @@ Model Context Protocol (MCP) server for connecting Antigravity / Gemini to STMIK
    }
    ```
 
-## Docker Deployment (Remote URL via Streamable HTTP)
+## Deploy via Python on Vercel (OAuth 2.1 + Stateless HTTP)
 
-The container image uses a lightweight `python:3.12-slim` + `uv` build without Firefox binaries.
+The repository includes a zero-config Vercel Python ASGI entrypoint at `app.py` (`uv` + `pyproject.toml` + `uv.lock`, without Playwright bundled so serverless stays lightweight).
 
-1. Prepare `.env` from `.env.example`, set a strong `MCP_AUTH_TOKEN`, and configure `LMS_EMAIL` / `LMS_PASSWORD` (or place an existing `session.json` inside `./data/session.json`):
-   ```bash
-   cp .env.example .env
-   python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+### 1. Google Cloud Console Setup
+
+For your `GOOGLE_CLIENT_ID`:
+1. Open **APIs & Services > Credentials** in Google Cloud Console and edit your **OAuth 2.0 Client ID** (`Web application`).
+2. Under **Authorized redirect URIs**, add:
+   ```text
+   https://<your-vercel-domain>/oauth/google/callback
    ```
-2. Start the container with Docker Compose:
-   ```bash
-   docker compose up -d --build
-   ```
-   Or build and run directly with Docker:
-   ```bash
-   docker build -t stmik-mi-lms-mcp .
-   docker run -d --name stmik-mi-lms-mcp \
-     -p 127.0.0.1:8000:8000 \
-     -v "$(pwd)/data:/data" \
-     -e MCP_AUTH_TOKEN="your-strong-random-token" \
-     -e LMS_EMAIL="your-nim@stmik-mi.ac.id" \
-     -e LMS_PASSWORD="your-lms-password" \
-     stmik-mi-lms-mcp
-   ```
-3. Expose port `8000` behind an **HTTPS reverse proxy** (Caddy, Nginx, Traefik, Cloudflare Tunnel, or your PaaS HTTPS ingress) so `Authorization: Bearer ...` and LMS payloads are encrypted in transit.
-4. Optional production hardening: set `MCP_ALLOWED_HOSTS` (e.g. `lms-mcp.example.com`) to enable DNS rebinding protection, and `MCP_STATELESS_HTTP=true` if deploying on multi-instance / serverless platforms.
+3. Copy your `Client ID` and `Client secret`.
 
-### Deploy on Render (Docker Web Service)
+### 2. Vercel Environment Variables
 
-1. Create a Web Service with **Language: Docker** pointing to this repository's `Dockerfile` (do not set `MCP_PORT`; Render injects `PORT` automatically and the server binds to it).
-2. In **Environment Variables**, set **`MCP_AUTH_TOKEN`** (required, otherwise the container exits on startup), plus `LMS_EMAIL` and `LMS_PASSWORD` for automatic LMS login.
-3. Set **Health Check Path** to `/health` (both `/` and `/health` return `200 OK` without exposing tool routes).
+Set these in **Vercel Project > Settings > Environment Variables**:
 
-### Connecting Gemini / Antigravity to the Deployed URL
+- **LMS credentials (recommended for serverless auto-login)**:
+  - `LMS_EMAIL`: your STMIK-MI LMS email
+  - `LMS_PASSWORD`: your STMIK-MI LMS password
+- **Google OAuth 2.1 Proxy**:
+  - `MCP_PUBLIC_URL`: `https://<your-vercel-domain>` (origin only, no trailing slash)
+  - `GOOGLE_CLIENT_ID`: your Google OAuth Client ID
+  - `GOOGLE_CLIENT_SECRET`: your Google OAuth Client Secret
+  - `MCP_OAUTH_ALLOWED_EMAILS`: comma-separated Google emails allowed to authorize (e.g. `you@gmail.com,you@stmik-mi.ac.id`) — **required, fails closed if empty**
+  - `MCP_OAUTH_SIGNING_SECRET`: random >=32-char secret (`python -c "import secrets; print(secrets.token_urlsafe(32))"`)
+- **Optional static OAuth client (for UIs requiring manual Client ID & Secret)**:
+  - `MCP_OAUTH_CLIENT_ID`: any static ID you choose (e.g. `chatgpt-stmik-lms`)
+  - `MCP_OAUTH_CLIENT_SECRET`: strong random secret you choose
+  - `MCP_OAUTH_DCR_ENABLED`: `true` (default; keeps `/register` enabled for Gemini Web / DCR clients)
+- **Optional static Bearer token (for Antigravity / Gemini CLI dual-auth)**:
+  - `MCP_AUTH_TOKEN`: strong random Bearer token
+
+### 3. Deploy to Vercel
+
+```powershell
+npm i -g vercel
+vercel --prod
+```
+
+When `VERCEL` is detected, `Settings` automatically uses `MCP_STATELESS_HTTP=true`, `MCP_HOST=0.0.0.0`, and writable `/tmp/stmik-mi-lms/*` paths.
+
+## Connecting Clients to Vercel
+
+### ChatGPT Web (`chatgpt.com` Custom MCP Connector)
+
+1. Open **Settings > Apps & Connectors** (Developer Mode) -> **Create / Add Custom MCP Server**.
+2. Set **MCP Server URL** to `https://<your-vercel-domain>/mcp`.
+3. Select **OAuth**:
+   - If ChatGPT uses Dynamic Client Registration, leave credentials automatic.
+   - If ChatGPT asks for **Client ID** and **Client Secret**, paste `MCP_OAUTH_CLIENT_ID` and `MCP_OAUTH_CLIENT_SECRET` (if it displays a callback URL and you set `MCP_OAUTH_CLIENT_REDIRECT_URIS`, include that URL).
+4. Complete the Google Sign-In prompt with an email listed in `MCP_OAUTH_ALLOWED_EMAILS`.
+
+### Gemini Web (`gemini.google.com`) / Gemini Enterprise
+
+- **Gemini Web Developer Mode**: Add `https://<your-vercel-domain>/mcp`. DCR (`/register`) registers automatically; if asked under *Additional settings*, enter `MCP_OAUTH_CLIENT_ID` and `MCP_OAUTH_CLIENT_SECRET`.
+- **Gemini Enterprise (Vertex AI)**: Set **MCP Server URL** to `https://<your-vercel-domain>/mcp`, **Authorization URL** to `https://<your-vercel-domain>/authorize`, **Token URL** to `https://<your-vercel-domain>/token`, and enter `MCP_OAUTH_CLIENT_ID` & `MCP_OAUTH_CLIENT_SECRET`.
+
+### Antigravity & Gemini CLI (Static Bearer Token)
+
+Set `MCP_AUTH_TOKEN` in Vercel alongside OAuth, then connect using static headers:
 
 - **Antigravity (`mcp_config.json`)**:
   ```json
   "stmik-mi-lms": {
-    "url": "https://lms-mcp.example.com/mcp",
+    "url": "https://<your-vercel-domain>/mcp",
     "headers": {
       "Authorization": "Bearer your-strong-random-token"
     }
   }
   ```
-  *(The legacy key `serverUrl` is also accepted instead of `url`.)*
 - **Gemini CLI (`settings.json`)**:
   ```json
   "mcpServers": {
     "stmik-mi-lms": {
-      "httpUrl": "https://lms-mcp.example.com/mcp",
+      "httpUrl": "https://<your-vercel-domain>/mcp",
       "headers": {
         "Authorization": "Bearer your-strong-random-token"
       }
@@ -95,14 +124,10 @@ The container image uses a lightweight `python:3.12-slim` + `uv` build without F
   }
   ```
 
-### Notes for Remote Container Usage
-
-- **Headless LMS Login**: `lms_login_google` requires a desktop GUI and will return an instructional error inside headless Linux containers. Use `LMS_EMAIL`/`LMS_PASSWORD` (`lms_login_credentials`) or mount a desktop-generated `session.json` into `/data/session.json`.
-- **File Downloads & Uploads**: `lms_download_file` writes to `/data/downloads` inside the container (`./data/downloads` on the host via Compose), and `file_path` parameters on upload tools read paths inside the container filesystem.
-
 ## Security Notes
 
 - Never commit `.env`, `data/`, or `session.json`.
-- HTTP transports (`streamable-http`, `sse`) fail closed when `MCP_AUTH_TOKEN` is unset unless `MCP_ALLOW_UNAUTHENTICATED=true` is explicitly configured.
-- Session cookies, passwords, and Bearer tokens are never written to logs or `mcp_config.json`.
+- HTTP transports fail closed unless Google OAuth (`MCP_OAUTH_ALLOWED_EMAILS` + `MCP_OAUTH_SIGNING_SECRET`), `MCP_AUTH_TOKEN`, or explicit `MCP_ALLOW_UNAUTHENTICATED=true` is configured.
+- Google OAuth tokens remain isolated server-side; clients receive short-lived HMAC-SHA256 signed MCP Bearer tokens scoped to `MCP_PUBLIC_URL/mcp`.
+- `lms_login_google` requires a desktop GUI and `--extra browser`; on Vercel serverless, use `LMS_EMAIL` and `LMS_PASSWORD`.
 - File downloads are restricted to verified `*.stmik-mi.ac.id` HTTPS hosts and sanitized inside `LMS_DOWNLOAD_DIR`.

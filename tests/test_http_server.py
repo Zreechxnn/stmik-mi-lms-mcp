@@ -1,4 +1,4 @@
-"""Tests for HTTP transport, Bearer auth middleware, health probes, and container config."""
+"""Tests for HTTP transport, Bearer auth middleware, health probes, and serverless config."""
 
 from __future__ import annotations
 
@@ -53,10 +53,9 @@ def test_settings_env_parsing_and_port_fallback(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_settings_rejects_reserved_mcp_paths(monkeypatch: pytest.MonkeyPatch) -> None:
-    with pytest.raises(ValueError, match="reserved"):
-        Settings(mcp_path="/health")
-    with pytest.raises(ValueError, match="reserved"):
-        Settings(mcp_path="/")
+    for path in ("/health", "/", "/authorize", "/token", "/register", "/revoke", "/.well-known/oauth-authorization-server"):
+        with pytest.raises(ValueError, match="reserved"):
+            Settings(mcp_path=path)
     monkeypatch.setenv("MCP_PATH", "/health")
     with pytest.raises(ValueError, match="reserved"):
         Settings()
