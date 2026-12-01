@@ -5,11 +5,13 @@ from __future__ import annotations
 import html
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
+from pydantic import BaseModel, Field
 
 from .config import (
     ALLOWED_ASSIGNMENT_EXTENSIONS,
@@ -100,6 +102,25 @@ def _validate_safe_segment(value: str | int, label: str) -> str:
     if not text or "/" in text or "\\" in text or ".." in text:
         raise LmsValidationError(f"Invalid {label}: {value!r}")
     return text
+
+
+def _validate_exam_identifiers(nomor_ujian: str, kode_soal: str) -> tuple[str, str]:
+    cleaned_nomor = nomor_ujian.strip()
+    cleaned_kode = kode_soal.strip()
+    if not cleaned_nomor or not cleaned_kode:
+        raise LmsValidationError("nomor_ujian and kode_soal are required.")
+    return cleaned_nomor, cleaned_kode
+
+
+class ExamOptionAnswer(BaseModel):
+    """Single multiple-choice answer entry for batch CBT Virtual Room saving."""
+
+    id_soal: int | str = Field(description="Question ID (id_soal) from lms_enter_exam_room.")
+    id_option: int | str = Field(description="Selected option ID (option_id) from lms_enter_exam_room.")
+    saved_id: int | str | None = Field(
+        default=None,
+        description="Optional existing saved_id from lms_enter_exam_room when updating an answer.",
+    )
 
 
 class LmsClient:
@@ -599,21 +620,20 @@ class LmsClient:
             "soal": soal,
         }
 
-    async def save_exam_option(
+    async def _post_exam_option(
         self,
         *,
         kelas_id: int,
-        nomor_ujian: str,
+        cleaned_nomor: str,
+        cleaned_kode: str,
         id_soal: int | str,
         id_option: int | str,
-        kode_soal: str,
         saved_id: int | str | None = None,
     ) -> dict[str, Any]:
-        """Save a single multiple-choice answer in the CBT Virtual Room (/room/save_option)."""
-        cleaned_nomor = nomor_ujian.strip()
-        cleaned_kode = kode_soal.strip()
-        if not cleaned_nomor or not cleaned_kode:
-            raise LmsValidationError("nomor_ujian and kode_soal are required.")
+        if (isinstance(id_soal, str) and not id_soal.strip()) or (
+            isinstance(id_option, str) and not id_option.strip()
+        ):
+            raise LmsValidationError("id_soal and id_option are required.")
         return await self.post_inertia(
             "/room/save_option",
             json_body={
@@ -625,6 +645,103 @@ class LmsClient:
                 "kode_soal": cleaned_kode,
             },
         )
+
+    async def save_exam_option(
+        self,
+        *,
+        kelas_id: int,
+        nomor_ujian: str,
+        id_soal: int | str,
+        id_option: int | str,
+        kode_soal: str,
+        saved_id: int | str | None = None,
+    ) -> dict[str, Any]:
+        """Save a single multiple-choice answer in the CBT Virtual Room (/room/save_option)."""
+        cleaned_nomor, cleaned_kode = _validate_exam_identifiers(nomor_ujian, kode_soal)
+        return await self._post_exam_option(
+            kelas_id=kelas_id,
+            cleaned_nomor=cleaned_nomor,
+            cleaned_kode=cleaned_kode,
+            id_soal=id_soal,
+            id_option=id_option,
+            saved_id=saved_id,
+        )
+
+    async def save_exam_options(
+        self,
+        *,
+        kelas_id: int,
+        nomor_ujian: str,
+        kode_soal: str,
+        answers: Sequence[ExamOptionAnswer | dict[str, Any]],
+        continue_on_error: bool = True,
+    ) -> dict[str, Any]:
+        """Save multiple CBT Virtual Room answers sequentially in one MCP request."""
+        cleaned_nomor, cleaned_kode = _validate_exam_identifiers(nomor_ujian, kode_soal)
+        if not answers:
+            raise LmsValidationError("At least one answer is required.")
+
+        parsed_answers = [
+            item if isinstance(item, ExamOptionAnswer) else ExamOptionAnswer.model_validate(item)
+            for item in answers
+        ]
+
+        results: list[dict[str, Any]] = []
+        saved_count = 0
+        failed_count = 0
+
+        for item in parsed_answers:
+            try:
+                response = await self._post_exam_option(
+                    kelas_id=kelas_id,
+                    cleaned_nomor=cleaned_nomor,
+                    cleaned_kode=cleaned_kode,
+                    id_soal=item.id_soal,
+                    id_option=item.id_option,
+                    saved_id=item.saved_id,
+                )
+            except (SessionExpiredError, LmsAuthError):
+                # Propagate authentication failures immediately instead of repeating requests per item.
+                raise
+            except LmsError as exc:
+                if not continue_on_error:
+                    raise
+                failed_count += 1
+                err_entry: dict[str, Any] = {
+                    "id_soal": item.id_soal,
+                    "id_option": item.id_option,
+                    "ok": False,
+                    "error": str(exc),
+                }
+                if item.saved_id is not None:
+                    err_entry["saved_id"] = item.saved_id
+                results.append(err_entry)
+                continue
+
+            saved_count += 1
+            ok_entry: dict[str, Any] = {
+                "id_soal": item.id_soal,
+                "id_option": item.id_option,
+                "ok": True,
+            }
+            if item.saved_id is not None:
+                ok_entry["saved_id"] = item.saved_id
+            if response.get("flash"):
+                ok_entry["flash"] = response["flash"]
+            if "data" in response:
+                ok_entry["data"] = response["data"]
+            results.append(ok_entry)
+
+        return {
+            "kelas_id": kelas_id,
+            "nomor_ujian": cleaned_nomor,
+            "kode_soal": cleaned_kode,
+            "total": len(parsed_answers),
+            "saved_count": saved_count,
+            "failed_count": failed_count,
+            "all_saved": failed_count == 0,
+            "results": results,
+        }
 
     async def submit_exam_room(
         self,

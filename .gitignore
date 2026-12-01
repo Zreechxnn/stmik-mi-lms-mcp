@@ -9,3 +9,4 @@ downloads/
 data/
 session.json
 *.log
+client_secret*.json

@@ -15,7 +15,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .auth_firefox import login_via_firefox
-from .client import LmsClient, LmsError, LmsHttpError, SessionExpiredError
+from .client import ExamOptionAnswer, LmsClient, LmsError, LmsHttpError, SessionExpiredError
 from .config import Settings
 from .http_app import build_http_app
 from .session_store import SessionStore
@@ -231,6 +231,24 @@ class LmsToolkit:
             id_option=id_option,
             kode_soal=kode_soal,
             saved_id=saved_id,
+        )
+
+    async def save_exam_options(
+        self,
+        *,
+        kelas_id: int,
+        nomor_ujian: str,
+        kode_soal: str,
+        answers: Sequence[ExamOptionAnswer],
+        continue_on_error: bool = True,
+    ) -> dict[str, Any]:
+        """Save multiple answer choices sequentially in the CBT Virtual Room."""
+        return await self.client.save_exam_options(
+            kelas_id=kelas_id,
+            nomor_ujian=nomor_ujian,
+            kode_soal=kode_soal,
+            answers=answers,
+            continue_on_error=continue_on_error,
         )
 
     async def submit_exam_room(
@@ -557,6 +575,36 @@ async def lms_save_exam_option(
 
 
 @mcp.tool()
+async def lms_save_exam_options(
+    kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
+    nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian).")],
+    kode_soal: Annotated[str, Field(min_length=1, description="Question set code (kode_soal) from lms_enter_exam_room.")],
+    answers: Annotated[
+        list[ExamOptionAnswer],
+        Field(
+            min_length=1,
+            max_length=200,
+            description="List of question/option selections to save sequentially in one MCP call.",
+        ),
+    ],
+    continue_on_error: Annotated[
+        bool,
+        Field(
+            description="If true, continue saving remaining questions when an item fails and report per-item results."
+        ),
+    ] = True,
+) -> dict[str, Any]:
+    """MUTATION: Batch-save multiple CBT Virtual Room answers sequentially in one MCP request (/room/save_option)."""
+    return await get_toolkit().save_exam_options(
+        kelas_id=kelas_id,
+        nomor_ujian=nomor_ujian,
+        kode_soal=kode_soal,
+        answers=answers,
+        continue_on_error=continue_on_error,
+    )
+
+
+@mcp.tool()
 async def lms_submit_exam_room(
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian).")],
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
@@ -695,7 +743,7 @@ async def lms_record_attendance(
 @mcp.custom_route("/", methods=["GET"])
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(_request: Request) -> JSONResponse:
-    """Lightweight liveness probe for Vercel and reverse-proxy health checks."""
+    """Lightweight liveness probe for Docker, Render, Vercel, and reverse-proxy health checks."""
     return JSONResponse({"status": "ok", "service": "stmik-mi-lms-mcp"})
 
 
