@@ -286,7 +286,7 @@ def _build_oauth_http_app(inner_app: Starlette, settings: Settings) -> ASGIApp:
     verifier = DualTokenVerifier(provider, settings)
     reg_options = ClientRegistrationOptions(
         enabled=settings.mcp_oauth_dcr_enabled,
-        valid_scopes=list(DEFAULT_OAUTH_SCOPES),
+        valid_scopes=None,
         default_scopes=list(DEFAULT_OAUTH_SCOPES),
     )
     rev_options = RevocationOptions(enabled=True)

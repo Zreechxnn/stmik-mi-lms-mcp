@@ -21,6 +21,35 @@ _MCP_HEADERS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "MCP_TRANSPORT",
+        "MCP_HOST",
+        "MCP_PORT",
+        "PORT",
+        "MCP_PATH",
+        "MCP_AUTH_TOKEN",
+        "MCP_ALLOW_UNAUTHENTICATED",
+        "MCP_STATELESS_HTTP",
+        "MCP_ALLOWED_HOSTS",
+        "MCP_ALLOWED_ORIGINS",
+        "MCP_PUBLIC_URL",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "MCP_OAUTH_ALLOWED_EMAILS",
+        "MCP_OAUTH_SIGNING_SECRET",
+        "MCP_OAUTH_CLIENT_ID",
+        "MCP_OAUTH_CLIENT_SECRET",
+        "MCP_OAUTH_CLIENT_REDIRECT_URIS",
+        "MCP_OAUTH_DCR_ENABLED",
+        "VERCEL",
+        "VERCEL_ENV",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 def _extract_jsonrpc_payload(response_text: str, content_type: str) -> dict:
     if "text/event-stream" in content_type:
         for line in response_text.splitlines():

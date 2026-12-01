@@ -8,6 +8,7 @@ import hmac
 import json
 import secrets
 import time
+import zlib
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
@@ -30,6 +31,7 @@ from mcp.server.auth.settings import ClientRegistrationOptions
 from mcp.shared.auth import (
     JWT_BEARER_GRANT_TYPE,
     InvalidRedirectUriError,
+    InvalidScopeError,
     OAuthClientInformationFull,
     OAuthClientMetadata,
     OAuthToken,
@@ -52,6 +54,8 @@ _TRUSTED_STATIC_REDIRECT_HOSTS: frozenset[str] = frozenset(
         "chatgpt.com",
         "chat.openai.com",
         "gemini.google.com",
+        "oauth-redirect.googleusercontent.com",
+        "oauth-redirect-sandbox.googleusercontent.com",
         "vertexaisearch.cloud.google.com",
         "claude.ai",
     }
@@ -100,10 +104,33 @@ class _IssuedAccessToken(AccessToken):
     jti: str
 
 
+def _validate_client_scope(allowed_scope_str: str | None, requested_scope: str | None) -> list[str] | None:
+    if requested_scope is None:
+        return None
+    requested_scopes = [item for item in requested_scope.split(" ") if item]
+    if not requested_scopes:
+        return None
+    allowed_scopes = set((allowed_scope_str or "").split())
+    for scope in requested_scopes:
+        if scope not in allowed_scopes:
+            raise InvalidScopeError(f"Client was not registered with scope {scope}")
+    return requested_scopes
+
+
+class _DynamicClientInformation(OAuthClientInformationFull):
+    """DCR client tolerating empty scope strings cleanly."""
+
+    def validate_scope(self, requested_scope: str | None) -> list[str] | None:
+        return _validate_client_scope(self.scope, requested_scope)
+
+
 class _StaticClientInformation(OAuthClientInformationFull):
     """Static OAuth client validating redirects against explicit URIs or trusted AI hosts."""
 
     allowed_exact_uris: tuple[str, ...] = ()
+
+    def validate_scope(self, requested_scope: str | None) -> list[str] | None:
+        return _validate_client_scope(self.scope, requested_scope)
 
     def validate_redirect_uri(self, redirect_uri: AnyUrl | None) -> AnyUrl:
         if redirect_uri is None:
@@ -149,8 +176,23 @@ class _SealedTokenCodec:
             counter += 1
         return b"".join(blocks)[:length]
 
-    def sign_json(self, payload: dict[str, Any], *, prefix: str) -> str:
+    @staticmethod
+    def _encode_json_bytes(payload: dict[str, Any]) -> bytes:
         raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        compressed = b"\x01" + zlib.compress(raw, level=9)
+        return compressed if len(compressed) < len(raw) else raw
+
+    @staticmethod
+    def _decode_json_bytes(data: bytes) -> dict[str, Any] | None:
+        try:
+            raw = zlib.decompress(data[1:]) if data.startswith(b"\x01") else data
+            decoded = json.loads(raw.decode("utf-8"))
+        except (zlib.error, ValueError, UnicodeDecodeError):
+            return None
+        return decoded if isinstance(decoded, dict) else None
+
+    def sign_json(self, payload: dict[str, Any], *, prefix: str) -> str:
+        raw = self._encode_json_bytes(payload)
         encoded = _b64u_encode(raw)
         sig_input = f"{prefix}.{encoded}".encode("ascii")
         sig = _b64u_encode(hmac.new(self._sign_key, sig_input, hashlib.sha256).digest())
@@ -169,13 +211,13 @@ class _SealedTokenCodec:
         if not hmac.compare_digest(sig, expected_sig):
             return None
         try:
-            decoded = json.loads(_b64u_decode(encoded).decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            raw = _b64u_decode(encoded)
+        except ValueError:
             return None
-        return decoded if isinstance(decoded, dict) else None
+        return self._decode_json_bytes(raw)
 
     def seal_json(self, payload: dict[str, Any], *, prefix: str) -> str:
-        plaintext = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        plaintext = self._encode_json_bytes(payload)
         nonce = secrets.token_bytes(16)
         stream = self._keystream(nonce, len(plaintext))
         ciphertext = bytes(a ^ b for a, b in zip(plaintext, stream, strict=True))
@@ -206,11 +248,7 @@ class _SealedTokenCodec:
         nonce, ciphertext = raw[:16], raw[16:]
         stream = self._keystream(nonce, len(ciphertext))
         plaintext = bytes(a ^ b for a, b in zip(ciphertext, stream, strict=True))
-        try:
-            decoded = json.loads(plaintext.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            return None
-        return decoded if isinstance(decoded, dict) else None
+        return self._decode_json_bytes(plaintext)
 
     def derive_client_secret(self, client_id: str) -> str:
         return hmac.new(
@@ -328,7 +366,7 @@ class GoogleProxyOAuthProvider(
             else self.codec.derive_client_secret(client_id)
         )
         secret_exp = payload.get("exp")
-        return OAuthClientInformationFull.model_validate(
+        return _DynamicClientInformation.model_validate(
             {
                 "client_id": client_id,
                 "client_id_issued_at": payload.get("iat"),
@@ -742,10 +780,22 @@ class StatelessRegistrationHandler:
     async def handle(self, request: Request) -> Response:
         try:
             body = await request.body()
-            client_metadata = OAuthClientMetadata.model_validate_json(body)
-        except ValidationError as validation_error:
+            raw_json = json.loads(body)
+            if isinstance(raw_json, dict):
+                cleaned = {k: v for k, v in raw_json.items() if v is not None}
+                if isinstance(cleaned.get("scope"), str) and not cleaned["scope"].strip():
+                    cleaned.pop("scope")
+                client_metadata = OAuthClientMetadata.model_validate(cleaned)
+            else:
+                client_metadata = OAuthClientMetadata.model_validate(raw_json)
+        except (ValueError, ValidationError) as validation_error:
+            detail = (
+                stringify_pydantic_error(validation_error)
+                if isinstance(validation_error, ValidationError)
+                else "Request body must be valid JSON."
+            )
             return PydanticJSONResponse(
-                content={"error": "invalid_client_metadata", "error_description": stringify_pydantic_error(validation_error)},
+                content={"error": "invalid_client_metadata", "error_description": detail},
                 status_code=400,
             )
 
@@ -760,20 +810,22 @@ class StatelessRegistrationHandler:
                 status_code=400,
             )
 
-        if client_metadata.scope is None and self.options.default_scopes is not None:
-            client_metadata.scope = " ".join(self.options.default_scopes)
-        elif client_metadata.scope is not None and self.options.valid_scopes is not None:
-            requested_scopes = set(client_metadata.scope.split())
+        requested_scopes = client_metadata.scope.split() if client_metadata.scope else []
+        if self.options.valid_scopes is not None:
             valid_scopes = set(self.options.valid_scopes)
-            if not requested_scopes.issubset(valid_scopes):
+            invalid = set(requested_scopes) - valid_scopes
+            if invalid:
                 return PydanticJSONResponse(
                     content={
                         "error": "invalid_client_metadata",
                         "error_description": "Requested scopes are not valid: "
-                        + ", ".join(sorted(requested_scopes - valid_scopes)),
+                        + ", ".join(sorted(invalid)),
                     },
                     status_code=400,
                 )
+        merged_scopes = list(dict.fromkeys([*requested_scopes, *(self.options.default_scopes or [])]))
+        if merged_scopes:
+            client_metadata.scope = " ".join(merged_scopes)
 
         if "authorization_code" not in client_metadata.grant_types:
             return PydanticJSONResponse(
