@@ -1,14 +1,20 @@
 [project]
 name = "stmik-mi-lms-mcp"
 version = "0.1.0"
-description = "MCP server connecting Antigravity to STMIK Mardira Indonesia LMS (lms.stmik-mi.ac.id)"
+description = "Public multi-tenant MCP server connecting Antigravity, Gemini, and ChatGPT to STMIK Mardira Indonesia LMS and SIAKAD"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "asyncpg>=0.30.0",
+    "cryptography>=44.0.0",
     "httpx>=0.28.0",
     "mcp>=2.0.0",
+    "openpyxl>=3.1.0",
     "pydantic>=2.0.0",
+    "pypdf>=5.0.0",
+    "python-docx>=1.1.0",
     "python-dotenv>=1.0.0",
+    "python-pptx>=1.0.0",
 ]
 
 [project.optional-dependencies]

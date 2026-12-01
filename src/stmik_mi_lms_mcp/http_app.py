@@ -1,12 +1,15 @@
-"""HTTP transport builders, Bearer middleware, and OAuth 2.1 wiring for remote MCP deployment."""
+"""HTTP transport builders, Bearer middleware, OAuth 2.1 wiring, and signed download handler."""
 
 from __future__ import annotations
 
 import base64
 import binascii
 import hmac
+import mimetypes
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlencode, urlparse
+from urllib.parse import parse_qsl, unquote, urlencode
 
 from mcp.server.auth.handlers.metadata import ProtectedResourceMetadataHandler
 from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
@@ -32,26 +35,49 @@ from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.cors import CORSMiddleware
-from starlette.responses import JSONResponse
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route, request_response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .config import Settings
+from .client import LmsError
+from .config import Settings, sanitize_upload_filename
+from .db import AppDatabase, PostgresDatabase
 from .oauth_provider import (
     DEFAULT_OAUTH_SCOPES,
     GOOGLE_CALLBACK_PATH,
+    LMS_LINK_PATH,
     DualTokenVerifier,
     GoogleProxyOAuthProvider,
     StatelessRegistrationHandler,
 )
+from .toolkit import (
+    ToolkitManager,
+    reset_active_toolkit_manager,
+    set_active_toolkit_manager,
+)
+
+
+class ToolkitManagerMiddleware:
+    """Pure ASGI middleware binding a ToolkitManager instance to each HTTP request."""
+
+    def __init__(self, app: ASGIApp, manager: ToolkitManager) -> None:
+        self.app = app
+        self.manager = manager
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+        token = set_active_toolkit_manager(self.manager)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            reset_active_toolkit_manager(token)
 
 
 class BearerTokenAuthMiddleware:
-    """Pure ASGI middleware enforcing static Bearer-token auth on HTTP MCP endpoints.
-
-    Uses pure ASGI rather than Starlette's BaseHTTPMiddleware so Streamable HTTP and
-    SSE responses stream without buffering.
-    """
+    """Pure ASGI middleware enforcing static Bearer-token auth on HTTP MCP endpoints."""
 
     def __init__(
         self,
@@ -281,8 +307,97 @@ def _protect_transport_routes(
     return wrapped
 
 
-def _build_oauth_http_app(inner_app: Starlette, settings: Settings) -> ASGIApp:
-    provider = GoogleProxyOAuthProvider(settings)
+def _build_signed_download_handler(manager: ToolkitManager) -> Any:
+    async def handle_download(request: Request) -> Response:
+        if manager.secret_box is None:
+            return JSONResponse({"error": "downloads_unavailable"}, status_code=404)
+
+        raw_token = str(request.path_params.get("download_token") or "")
+        payload = manager.secret_box.verify_download_token(raw_token)
+        if payload is None or payload.get("uid") is None:
+            return JSONResponse(
+                {"error": "invalid_or_expired_token"},
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        uid = int(payload["uid"])
+        kind = str(payload.get("kind") or "get")
+        portal = str(payload.get("portal") or "lms")
+        rel = payload.get("rel")
+        src = payload.get("src")
+        sem = payload.get("sem")
+
+        try:
+            toolkit = await manager.get_toolkit_for_user_id(uid)
+        except (PermissionError, RuntimeError):
+            return JSONResponse(
+                {"error": "user_not_found"},
+                status_code=404,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        raw_bytes: bytes | None = None
+        filename: str = "download.bin"
+        content_type: str = "application/octet-stream"
+
+        if rel:
+            try:
+                safe_rel = sanitize_upload_filename(str(rel))
+            except ValueError:
+                return JSONResponse({"error": "invalid_filename"}, status_code=400)
+            user_root = toolkit.download_dir.resolve()
+            candidate = (user_root / safe_rel).resolve()
+            if candidate.is_relative_to(user_root) and candidate.is_file():
+                raw_bytes = candidate.read_bytes()
+                filename = candidate.name
+                guessed, _ = mimetypes.guess_type(filename)
+                if guessed:
+                    content_type = guessed
+
+        if raw_bytes is None:
+            try:
+                if kind == "dhs":
+                    raw_bytes, fetched_name, content_type = await toolkit.siakad.fetch_dhs_bytes(
+                        semesters=sem
+                    )
+                else:
+                    if not src:
+                        return JSONResponse({"error": "file_not_found"}, status_code=404)
+                    client = toolkit.siakad if portal == "siakad" else toolkit.client
+                    raw_bytes, fetched_name, content_type = await client.fetch_download_bytes(
+                        str(src)
+                    )
+                filename = sanitize_upload_filename(str(rel or fetched_name))
+            except (LmsError, ValueError) as exc:
+                return JSONResponse(
+                    {"error": "download_failed", "error_description": str(exc)},
+                    status_code=502,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+        safe_header_name = filename.replace('"', "")
+        return Response(
+            content=raw_bytes,
+            media_type=(content_type.split(";")[0].strip() or "application/octet-stream"),
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_header_name}"',
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    return handle_download
+
+
+def _build_oauth_http_app(
+    inner_app: Starlette,
+    settings: Settings,
+    *,
+    db: AppDatabase,
+    manager: ToolkitManager,
+) -> ASGIApp:
+    provider = GoogleProxyOAuthProvider(settings, db=db)
     verifier = DualTokenVerifier(provider, settings)
     reg_options = ClientRegistrationOptions(
         enabled=settings.mcp_oauth_dcr_enabled,
@@ -314,7 +429,6 @@ def _build_oauth_http_app(inner_app: Starlette, settings: Settings) -> ASGIApp:
             request_response(stateless_register.handle),
             DEFAULT_MAX_REQUEST_BODY_SIZE,
         )
-        # Replace SDK RegistrationHandler so registered client_id/secret stay stateless across lambdas.
         register_route = Route(
             REGISTRATION_PATH,
             endpoint=CORSMiddleware(
@@ -334,7 +448,7 @@ def _build_oauth_http_app(inner_app: Starlette, settings: Settings) -> ASGIApp:
         resource_url=resource_server_url,
         authorization_servers=[issuer_url],
         scopes_supported=list(DEFAULT_OAUTH_SCOPES),
-        resource_name="STMIK-MI LMS MCP",
+        resource_name="STMIK-MI LMS & SIAKAD MCP",
     )
 
     root_metadata_handler = ProtectedResourceMetadataHandler(
@@ -342,7 +456,7 @@ def _build_oauth_http_app(inner_app: Starlette, settings: Settings) -> ASGIApp:
             resource=resource_server_url,
             authorization_servers=[issuer_url],
             scopes_supported=list(DEFAULT_OAUTH_SCOPES),
-            resource_name="STMIK-MI LMS MCP",
+            resource_name="STMIK-MI LMS & SIAKAD MCP",
         )
     )
     extra_routes: list[BaseRoute] = [
@@ -356,6 +470,21 @@ def _build_oauth_http_app(inner_app: Starlette, settings: Settings) -> ASGIApp:
             endpoint=provider.handle_google_callback,
             methods=["GET"],
         ),
+        Route(
+            LMS_LINK_PATH,
+            endpoint=provider.handle_lms_link_get,
+            methods=["GET"],
+        ),
+        Route(
+            LMS_LINK_PATH,
+            endpoint=provider.handle_lms_link_post,
+            methods=["POST"],
+        ),
+        Route(
+            "/downloads/{download_token}",
+            endpoint=_build_signed_download_handler(manager),
+            methods=["GET"],
+        ),
     ]
 
     transport_routes = _protect_transport_routes(
@@ -364,7 +493,17 @@ def _build_oauth_http_app(inner_app: Starlette, settings: Settings) -> ASGIApp:
         resource_metadata_url,
     )
 
-    return Starlette(
+    @asynccontextmanager
+    async def _lifespan(app_instance: Starlette) -> AsyncIterator[None]:
+        await db.ensure_schema()
+        async with inner_app.router.lifespan_context(app_instance):
+            try:
+                yield
+            finally:
+                await manager.aclose()
+                await db.close()
+
+    oauth_app = Starlette(
         debug=inner_app.debug,
         routes=[*auth_routes, *protected_resource_routes, *extra_routes, *transport_routes],
         middleware=[
@@ -378,13 +517,20 @@ def _build_oauth_http_app(inner_app: Starlette, settings: Settings) -> ASGIApp:
             ),
             Middleware(AuthContextMiddleware),
         ],
-        lifespan=inner_app.router.lifespan_context,
+        lifespan=_lifespan,
     )
+    return ToolkitManagerMiddleware(oauth_app, manager)
 
 
-def build_http_app(mcp_server: MCPServer[Any], settings: Settings) -> ASGIApp:
+def build_http_app(
+    mcp_server: MCPServer[Any],
+    settings: Settings,
+    *,
+    db: AppDatabase | None = None,
+    toolkit_manager: ToolkitManager | None = None,
+) -> ASGIApp:
     """Create the configured HTTP ASGI app with Google OAuth 2.1 proxy or Bearer auth."""
-    settings.validate_http_security()
+    settings.validate_http_security(require_database_for_oauth=(db is None))
     transport_security = build_transport_security(settings)
 
     if settings.mcp_transport == "streamable-http":
@@ -403,9 +549,28 @@ def build_http_app(mcp_server: MCPServer[Any], settings: Settings) -> ASGIApp:
     else:
         raise ValueError(f"Unsupported HTTP transport: {settings.mcp_transport!r}")
 
-    if settings.oauth_enabled:
-        return _build_oauth_http_app(app, settings)
+    resolved_db: AppDatabase | None = db
+    if resolved_db is None and settings.oauth_enabled:
+        resolved_db = PostgresDatabase(settings)
 
+    manager = toolkit_manager or ToolkitManager(settings, db=resolved_db)
+
+    if settings.oauth_enabled:
+        assert resolved_db is not None
+        return _build_oauth_http_app(app, settings, db=resolved_db, manager=manager)
+
+    base_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _non_oauth_lifespan(app_instance: Starlette) -> AsyncIterator[None]:
+        async with base_lifespan(app_instance):
+            try:
+                yield
+            finally:
+                await manager.aclose()
+
+    app.router.lifespan_context = _non_oauth_lifespan
+    wrapped_app: ASGIApp = ToolkitManagerMiddleware(app, manager)
     if settings.mcp_auth_token:
-        return BearerTokenAuthMiddleware(app, expected_token=settings.mcp_auth_token)
-    return app
+        return BearerTokenAuthMiddleware(wrapped_app, expected_token=settings.mcp_auth_token)
+    return wrapped_app

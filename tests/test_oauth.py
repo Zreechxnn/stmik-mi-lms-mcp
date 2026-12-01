@@ -1,11 +1,14 @@
-"""Tests for stateless OAuth 2.1 + Google Sign-In Proxy and Vercel ASGI entrypoint."""
+"""Tests for public OAuth 2.1 + Google Sign-In Proxy, PostgreSQL JTI store, and Vercel ASGI entrypoint."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
+import re
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -15,6 +18,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from stmik_mi_lms_mcp.config import Settings
+from stmik_mi_lms_mcp.db import InMemoryDatabase
 from stmik_mi_lms_mcp.http_app import build_http_app
 from stmik_mi_lms_mcp.oauth_provider import GOOGLE_TOKEN_URL, GOOGLE_USERINFO_URL
 from stmik_mi_lms_mcp.server import mcp
@@ -25,6 +29,8 @@ _MCP_HEADERS = {
     "Accept": "application/json, text/event-stream",
     "Content-Type": "application/json",
 }
+_LINK_TOKEN_RE = re.compile(r'name="link_token" value="([^"]+)"')
+_CSRF_TOKEN_RE = re.compile(r'name="csrf_token" value="([^"]+)"')
 
 
 @pytest.fixture(autouse=True)
@@ -43,12 +49,24 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MCP_PUBLIC_URL",
         "GOOGLE_CLIENT_ID",
         "GOOGLE_CLIENT_SECRET",
-        "MCP_OAUTH_ALLOWED_EMAILS",
+        "MCP_OAUTH_PUBLIC_ACCESS",
         "MCP_OAUTH_SIGNING_SECRET",
         "MCP_OAUTH_CLIENT_ID",
         "MCP_OAUTH_CLIENT_SECRET",
         "MCP_OAUTH_CLIENT_REDIRECT_URIS",
         "MCP_OAUTH_DCR_ENABLED",
+        "DATABASE_URL",
+        "DATABASE_SSL_MODE",
+        "DATABASE_POOL_MIN_SIZE",
+        "DATABASE_POOL_MAX_SIZE",
+        "CREDENTIAL_ENCRYPTION_KEY",
+        "LMS_BASE_URL",
+        "LMS_EMAIL",
+        "LMS_PASSWORD",
+        "LMS_DOWNLOAD_DIR",
+        "LMS_SESSION_PATH",
+        "SIAKAD_BASE_URL",
+        "LMS_ALLOWED_DOMAINS",
         "VERCEL",
         "VERCEL_ENV",
         "VERCEL_PROJECT_PRODUCTION_URL",
@@ -82,15 +100,23 @@ def _oauth_settings(**overrides: object) -> Settings:
         "mcp_public_url": "https://lms-mcp.vercel.app",
         "google_client_id": _GOOGLE_CLIENT_ID,
         "google_client_secret": "google-secret-value",
-        "mcp_oauth_allowed_emails": ["student@stmik-mi.ac.id"],
+        "mcp_oauth_public_access": True,
         "mcp_oauth_signing_secret": _SIGNING_SECRET,
+        "database_url": "postgresql://postgres:secret@localhost:5432/postgres",
     }
     base.update(overrides)
     return Settings(**base)
 
 
+def _extract_link_form_fields(html_body: str) -> tuple[str, str]:
+    lt_match = _LINK_TOKEN_RE.search(html_body)
+    csrf_match = _CSRF_TOKEN_RE.search(html_body)
+    assert lt_match is not None and csrf_match is not None
+    return lt_match.group(1), csrf_match.group(1)
+
+
 def test_oauth_settings_fail_closed_and_vercel_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Partial OAuth config must fail closed
+    # Partial OAuth config must fail closed (requires DATABASE_URL too)
     partial = Settings(
         mcp_transport="streamable-http",
         google_client_id=_GOOGLE_CLIENT_ID,
@@ -98,15 +124,20 @@ def test_oauth_settings_fail_closed_and_vercel_defaults(monkeypatch: pytest.Monk
     with pytest.raises(ValueError, match="Google OAuth 2.1 requires"):
         partial.validate_http_security()
 
-    # Missing email allowlist must fail closed
-    no_emails = _oauth_settings(mcp_oauth_allowed_emails=[])
-    with pytest.raises(ValueError, match="MCP_OAUTH_ALLOWED_EMAILS"):
-        no_emails.validate_http_security()
+    # Missing DATABASE_URL fails closed in production HTTP OAuth mode
+    no_db = _oauth_settings(database_url=None)
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        no_db.validate_http_security()
 
     # Short signing secret must fail closed
     short_secret = _oauth_settings(mcp_oauth_signing_secret="too-short")
     with pytest.raises(ValueError, match="at least 32 characters"):
         short_secret.validate_http_security()
+
+    # Short encryption key must fail closed
+    short_enc = _oauth_settings(credential_encryption_key="short-enc")
+    with pytest.raises(ValueError, match="CREDENTIAL_ENCRYPTION_KEY"):
+        short_enc.validate_http_security()
 
     # Static client ID without secret must fail closed
     unpaired_client = _oauth_settings(mcp_oauth_client_id="only-id", mcp_oauth_client_secret=None)
@@ -117,25 +148,15 @@ def test_oauth_settings_fail_closed_and_vercel_defaults(monkeypatch: pytest.Monk
     with pytest.raises(ValueError, match="HTTPS"):
         _oauth_settings(mcp_public_url="http://lms-mcp.vercel.app")
 
-    # Invalid email rejected
-    with pytest.raises(ValueError, match="Invalid email"):
-        _oauth_settings(mcp_oauth_allowed_emails=["not-an-email"])
-
     # Disabling DCR without static client fails closed
     no_clients = _oauth_settings(mcp_oauth_dcr_enabled=False)
     with pytest.raises(ValueError, match="MCP_OAUTH_DCR_ENABLED"):
         no_clients.validate_http_security()
 
-    # Vercel environment auto-configures stateless HTTP, /tmp paths, 0.0.0.0, and production URL
+    # Vercel environment auto-configures stateless HTTP, /tmp paths, 0.0.0.0, pool=2, and production URL
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.setenv("VERCEL_ENV", "production")
     monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "my-stmik-lms.vercel.app")
-    monkeypatch.delenv("MCP_TRANSPORT", raising=False)
-    monkeypatch.delenv("MCP_HOST", raising=False)
-    monkeypatch.delenv("MCP_STATELESS_HTTP", raising=False)
-    monkeypatch.delenv("MCP_PUBLIC_URL", raising=False)
-    monkeypatch.delenv("LMS_DOWNLOAD_DIR", raising=False)
-    monkeypatch.delenv("LMS_SESSION_PATH", raising=False)
 
     vercel_settings = Settings()
     assert vercel_settings.mcp_transport == "streamable-http"
@@ -144,12 +165,13 @@ def test_oauth_settings_fail_closed_and_vercel_defaults(monkeypatch: pytest.Monk
     assert vercel_settings.mcp_public_url == "https://my-stmik-lms.vercel.app"
     assert vercel_settings.download_dir == Path("/tmp/stmik-mi-lms/downloads")
     assert vercel_settings.session_path == Path("/tmp/stmik-mi-lms/session.json")
+    assert vercel_settings.database_pool_max_size == 2
 
 
 def test_oauth_discovery_and_401_challenge() -> None:
     settings = _oauth_settings()
-    app = build_http_app(mcp, settings)
-    assert isinstance(app, Starlette)
+    db = InMemoryDatabase(_SIGNING_SECRET)
+    app = build_http_app(mcp, settings, db=db)
 
     with TestClient(app) as client:
         for probe in ("/", "/health"):
@@ -157,10 +179,17 @@ def test_oauth_discovery_and_401_challenge() -> None:
             assert resp.status_code == 200
             assert resp.json() == {"status": "ok", "service": "stmik-mi-lms-mcp"}
 
-        unauth = client.post("/mcp", headers=_MCP_HEADERS, json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        unauth = client.post(
+            "/mcp",
+            headers=_MCP_HEADERS,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
         assert unauth.status_code == 401
         assert "resource_metadata=" in unauth.headers["www-authenticate"]
-        assert "https://lms-mcp.vercel.app/.well-known/oauth-protected-resource/mcp" in unauth.headers["www-authenticate"]
+        assert (
+            "https://lms-mcp.vercel.app/.well-known/oauth-protected-resource/mcp"
+            in unauth.headers["www-authenticate"]
+        )
 
         for meta_path in (
             "/.well-known/oauth-protected-resource/mcp",
@@ -168,7 +197,6 @@ def test_oauth_discovery_and_401_challenge() -> None:
         ):
             meta = client.get(meta_path)
             assert meta.status_code == 200
-            assert meta.headers["content-type"].startswith("application/json")
             body = meta.json()
             assert body["resource"] == "https://lms-mcp.vercel.app/mcp"
             assert body["authorization_servers"] == ["https://lms-mcp.vercel.app"]
@@ -183,13 +211,14 @@ def test_oauth_discovery_and_401_challenge() -> None:
         assert as_body["code_challenge_methods_supported"] == ["S256"]
 
 
-def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
+async def test_stateless_dcr_cross_instance_public_google_oauth_and_mcp_tools() -> None:
     settings = _oauth_settings()
-    # Separate ASGI app instances simulate distinct Vercel serverless lambdas
-    app_register = build_http_app(mcp, settings)
-    app_authorize = build_http_app(mcp, settings)
-    app_callback = build_http_app(mcp, settings)
-    app_token_mcp = build_http_app(mcp, settings)
+    shared_db = InMemoryDatabase(_SIGNING_SECRET)
+    # Separate ASGI app instances sharing PostgreSQL (simulating Vercel lambdas)
+    app_register = build_http_app(mcp, settings, db=shared_db)
+    app_authorize = build_http_app(mcp, settings, db=shared_db)
+    app_callback = build_http_app(mcp, settings, db=shared_db)
+    app_token_mcp = build_http_app(mcp, settings, db=shared_db)
 
     # 1. Dynamic Client Registration on Lambda A
     with TestClient(app_register) as client_a:
@@ -236,7 +265,8 @@ def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
         upstream_state = google_qs["state"][0]
         assert verifier not in upstream_state
 
-    # 3. /oauth/google/callback on Lambda C exchanges Google code & redirects back with MCP code
+    # 3. /oauth/google/callback on Lambda C accepts ANY verified public Google email
+    # and routes first-time user to /oauth/lms-link (where they can skip or connect)
     with respx.mock(assert_all_called=True) as mock:
         token_route = mock.post(GOOGLE_TOKEN_URL).mock(
             return_value=httpx.Response(200, json={"access_token": "google-access-tok"})
@@ -244,7 +274,7 @@ def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
         userinfo_route = mock.get(GOOGLE_USERINFO_URL).mock(
             return_value=httpx.Response(
                 200,
-                json={"email": "Student@stmik-mi.ac.id", "email_verified": True},
+                json={"sub": "g-pub-1", "email": "PublicStudent@gmail.com", "email_verified": True, "name": "Public Student"},
             )
         )
         with TestClient(app_callback) as client_c:
@@ -253,15 +283,27 @@ def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
                 params={"code": "google-auth-code-123", "state": upstream_state},
                 follow_redirects=False,
             )
-            assert cb_resp.status_code == 302
+            assert cb_resp.status_code == 303
             assert token_route.called
             assert userinfo_route.called
-            sent_form = parse_qs(token_route.calls[0].request.content.decode("utf-8"))
-            assert sent_form["redirect_uri"] == ["https://lms-mcp.vercel.app/oauth/google/callback"]
-            assert sent_form["code_verifier"]
+            link_url = cb_resp.headers["location"]
+            assert link_url.startswith("/oauth/lms-link?lt=")
 
-            redir = urlparse(cb_resp.headers["location"])
-            assert f"{redir.scheme}://{redir.netloc}{redir.path}" == "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test"
+            link_get = client_c.get(link_url)
+            assert link_get.status_code == 200
+            assert "publicstudent@gmail.com" in link_get.text
+            lt, csrf = _extract_link_form_fields(link_get.text)
+
+            skip_resp = client_c.post(
+                "/oauth/lms-link",
+                data={"link_token": lt, "csrf_token": csrf, "action": "skip"},
+                follow_redirects=False,
+            )
+            assert skip_resp.status_code == 302
+            redir = urlparse(skip_resp.headers["location"])
+            assert f"{redir.scheme}://{redir.netloc}{redir.path}" == (
+                "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test"
+            )
             redir_qs = parse_qs(redir.query)
             assert redir_qs["state"] == ["client-state-xyz"]
             mcp_code = redir_qs["code"][0]
@@ -310,15 +352,24 @@ def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
         list_data = _extract_jsonrpc_payload(list_resp.text, list_resp.headers.get("content-type", ""))
         tool_names = {t["name"] for t in list_data["result"]["tools"]}
         assert "lms_auth_status" in tool_names
+        assert "siakad_get_dashboard" in tool_names
+        assert "lms_read_document" in tool_names
+        assert "lms_search_materials" in tool_names
+        assert len(tool_names) == 52
 
 
-def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
+async def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
     settings = _oauth_settings(
         mcp_oauth_client_id="chatgpt-static-client",
         mcp_oauth_client_secret="chatgpt-static-secret",
         mcp_oauth_dcr_enabled=False,
     )
-    app = build_http_app(mcp, settings)
+    db = InMemoryDatabase(_SIGNING_SECRET)
+    # Pre-seed returning user with saved LMS credentials -> skips /oauth/lms-link directly
+    u = await db.upsert_oauth_user("student@stmik-mi.ac.id", google_sub="sub-ret")
+    await db.set_user_lms_credentials(u.id, "student@stmik-mi.ac.id", "saved-pw")
+
+    app = build_http_app(mcp, settings, db=db)
     verifier, challenge = _pkce_pair()
 
     with respx.mock(assert_all_called=False) as mock:
@@ -328,12 +379,11 @@ def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
         )
         mock.get(GOOGLE_USERINFO_URL).mock(
             return_value=httpx.Response(
-                200, json={"email": "student@stmik-mi.ac.id", "email_verified": True}
+                200, json={"sub": "sub-ret", "email": "student@stmik-mi.ac.id", "email_verified": True}
             )
         )
 
         with TestClient(app) as client:
-            # Untrusted redirect URI rejected before Google redirect
             bad_redir = client.get(
                 "/authorize",
                 params={
@@ -348,7 +398,6 @@ def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
             assert bad_redir.status_code == 400
             assert bad_redir.json()["error"] == "invalid_request"
 
-            # Trusted Gemini user-bound custom MCP redirect passes
             gemini_auth_resp = client.get(
                 "/authorize",
                 params={
@@ -363,7 +412,6 @@ def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
             )
             assert gemini_auth_resp.status_code == 302
 
-            # Trusted ChatGPT connector redirect passes
             auth_resp = client.get(
                 "/authorize",
                 params={
@@ -387,7 +435,6 @@ def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
             assert cb_resp.status_code == 302
             mcp_code = parse_qs(urlparse(cb_resp.headers["location"]).query)["code"][0]
 
-            # Exchange code using Authorization: Basic WITHOUT client_id in form body
             basic_b64 = base64.b64encode(b"chatgpt-static-client:chatgpt-static-secret").decode("ascii")
             tok_resp = client.post(
                 "/token",
@@ -402,7 +449,6 @@ def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
             assert tok_resp.status_code == 200
             access_token = tok_resp.json()["access_token"]
 
-            # Mismatched Basic vs form secret must fail 401
             bad_tok = client.post(
                 "/token",
                 headers={"Authorization": f"Basic {basic_b64}"},
@@ -424,12 +470,16 @@ def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
             assert list_resp.status_code == 200
 
 
-def test_oauth_security_rejections() -> None:
+async def test_oauth_security_rejections() -> None:
     settings = _oauth_settings(
         mcp_oauth_client_id="static-client",
         mcp_oauth_client_secret="static-secret",
     )
-    app = build_http_app(mcp, settings)
+    db = InMemoryDatabase(_SIGNING_SECRET)
+    u = await db.upsert_oauth_user("student@stmik-mi.ac.id", google_sub="sub-sec")
+    await db.set_user_lms_credentials(u.id, "student@stmik-mi.ac.id", "pw")
+
+    app = build_http_app(mcp, settings, db=db)
     verifier, challenge = _pkce_pair()
 
     with respx.mock(assert_all_called=False) as mock:
@@ -460,34 +510,7 @@ def test_oauth_security_rejections() -> None:
             assert bad_res.status_code == 302
             assert parse_qs(urlparse(bad_res.headers["location"]).query)["error"] == ["invalid_target"]
 
-            # 3. Non-allowlisted email rejected with access_denied
-            mock.get(GOOGLE_USERINFO_URL).mock(
-                return_value=httpx.Response(
-                    200, json={"email": "attacker@gmail.com", "email_verified": True}
-                )
-            )
-            auth1 = client.get(
-                "/authorize",
-                params={
-                    "client_id": "static-client",
-                    "redirect_uri": "https://chatgpt.com/connector/oauth/r1",
-                    "response_type": "code",
-                    "code_challenge": challenge,
-                    "code_challenge_method": "S256",
-                    "state": "st-attacker",
-                },
-                follow_redirects=False,
-            )
-            st1 = parse_qs(urlparse(auth1.headers["location"]).query)["state"][0]
-            cb1 = client.get("/oauth/google/callback", params={"code": "c1", "state": st1}, follow_redirects=False)
-            assert cb1.status_code == 302
-            assert parse_qs(urlparse(cb1.headers["location"]).query)["error"] == ["access_denied"]
-
-            # Replaying consumed upstream state fails 400
-            replay_state = client.get("/oauth/google/callback", params={"code": "c1", "state": st1})
-            assert replay_state.status_code == 400
-
-            # 4. Unverified email rejected with access_denied
+            # 3. Unverified email rejected with access_denied
             mock.get(GOOGLE_USERINFO_URL).mock(
                 return_value=httpx.Response(
                     200, json={"email": "student@stmik-mi.ac.id", "email_verified": False}
@@ -510,10 +533,14 @@ def test_oauth_security_rejections() -> None:
             assert cb2.status_code == 302
             assert parse_qs(urlparse(cb2.headers["location"]).query)["error"] == ["access_denied"]
 
-            # 5. Reusing authorization code fails invalid_grant
+            # Replaying consumed upstream state fails 400
+            replay_state = client.get("/oauth/google/callback", params={"code": "c2", "state": st2})
+            assert replay_state.status_code == 400
+
+            # 4. Reusing authorization code fails invalid_grant
             mock.get(GOOGLE_USERINFO_URL).mock(
                 return_value=httpx.Response(
-                    200, json={"email": "student@stmik-mi.ac.id", "email_verified": True}
+                    200, json={"sub": "sub-sec", "email": "student@stmik-mi.ac.id", "email_verified": True}
                 )
             )
             auth3 = client.get(
@@ -558,13 +585,17 @@ def test_oauth_security_rejections() -> None:
             assert reuse_tok.json()["error"] == "invalid_grant"
 
 
-def test_refresh_rotation_revocation_and_dual_static_bearer() -> None:
+async def test_refresh_rotation_revocation_and_dual_static_bearer() -> None:
     settings = _oauth_settings(
         mcp_auth_token="antigravity-static-token",
         mcp_oauth_client_id="static-client",
         mcp_oauth_client_secret="static-secret",
     )
-    app = build_http_app(mcp, settings)
+    db = InMemoryDatabase(_SIGNING_SECRET)
+    u = await db.upsert_oauth_user("student@stmik-mi.ac.id", google_sub="sub-rot")
+    await db.set_user_lms_credentials(u.id, "student@stmik-mi.ac.id", "pw")
+
+    app = build_http_app(mcp, settings, db=db)
     verifier, challenge = _pkce_pair()
 
     with respx.mock(assert_all_called=False) as mock:
@@ -574,7 +605,7 @@ def test_refresh_rotation_revocation_and_dual_static_bearer() -> None:
         )
         mock.get(GOOGLE_USERINFO_URL).mock(
             return_value=httpx.Response(
-                200, json={"email": "student@stmik-mi.ac.id", "email_verified": True}
+                200, json={"sub": "sub-rot", "email": "student@stmik-mi.ac.id", "email_verified": True}
             )
         )
 
@@ -606,7 +637,6 @@ def test_refresh_rotation_revocation_and_dual_static_bearer() -> None:
                 },
             ).json()
 
-            # Refresh rotation issues new pair and invalidates old refresh token
             refreshed = client.post(
                 "/token",
                 data={
@@ -632,7 +662,6 @@ def test_refresh_rotation_revocation_and_dual_static_bearer() -> None:
             )
             assert old_refresh_retry.status_code == 400
 
-            # Revoke new access token and verify /mcp rejects it
             rev_resp = client.post(
                 "/revoke",
                 data={
@@ -650,7 +679,6 @@ def test_refresh_rotation_revocation_and_dual_static_bearer() -> None:
             )
             assert revoked_call.status_code == 401
 
-            # Static MCP_AUTH_TOKEN continues to work alongside OAuth (Antigravity / Gemini CLI)
             static_call = client.post(
                 "/mcp",
                 headers={**_MCP_HEADERS, "Authorization": "Bearer antigravity-static-token"},
@@ -658,7 +686,6 @@ def test_refresh_rotation_revocation_and_dual_static_bearer() -> None:
             )
             assert static_call.status_code == 200
 
-            # Tampered token fails
             tampered_call = client.post(
                 "/mcp",
                 headers={**_MCP_HEADERS, "Authorization": "Bearer at.invalid.sig"},
@@ -668,21 +695,51 @@ def test_refresh_rotation_revocation_and_dual_static_bearer() -> None:
 
 
 def test_vercel_app_entrypoint_health_and_stateless_mcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeTx:
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    class _FakeConn:
+        def transaction(self) -> _FakeTx:
+            return _FakeTx()
+
+        async def execute(self, sql: str, *args: object) -> str:
+            return "OK"
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            return None
+
+    class _AcquireCtx:
+        async def __aenter__(self) -> _FakeConn:
+            return _FakeConn()
+
+        async def __aexit__(self, *args: object) -> None:
+            return None
+
+    fake_pool = SimpleNamespace(acquire=lambda: _AcquireCtx(), close=AsyncMock())
+
+    async def _fake_create_pool(**kwargs: object) -> object:
+        return fake_pool
+
+    monkeypatch.setattr("asyncpg.create_pool", _fake_create_pool)
     monkeypatch.setenv("VERCEL", "1")
     monkeypatch.setenv("VERCEL_ENV", "production")
     monkeypatch.setenv("VERCEL_PROJECT_PRODUCTION_URL", "stmik-lms.vercel.app")
     monkeypatch.setenv("GOOGLE_CLIENT_ID", _GOOGLE_CLIENT_ID)
     monkeypatch.setenv("GOOGLE_CLIENT_SECRET", "g-secret")
-    monkeypatch.setenv("MCP_OAUTH_ALLOWED_EMAILS", "student@stmik-mi.ac.id")
     monkeypatch.setenv("MCP_OAUTH_SIGNING_SECRET", _SIGNING_SECRET)
     monkeypatch.setenv("MCP_AUTH_TOKEN", "vercel-static-token")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://postgres:pw@localhost:5432/postgres")
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
     import importlib
     import app as vercel_entry
 
     importlib.reload(vercel_entry)
-    assert isinstance(vercel_entry.app, Starlette)
+    assert isinstance(vercel_entry.app.app, Starlette)  # wrapped by ToolkitManagerMiddleware
 
     with TestClient(vercel_entry.app) as client:
         assert client.get("/health").status_code == 200

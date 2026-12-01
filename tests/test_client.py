@@ -797,3 +797,121 @@ async def test_save_exam_options_26_questions_chunked(
     assert save_route.call_count == 26
 
     await client.aclose()
+
+
+@respx.mock
+async def test_post_inertia_429_rewinds_multipart_upload_and_validates_exam_options(
+    tmp_path: Path,
+) -> None:
+    client = _make_client(tmp_path)
+    client.store.save(SessionData(cookies={"XSRF-TOKEN": "x1", "lms_mi_session": "s1"}))
+    client.reload_session_from_store()
+
+    with pytest.raises(LmsValidationError, match="id_soal and id_option are required"):
+        await client.save_exam_option(
+            kelas_id=42, nomor_ujian="UTS-02", id_soal="  ", id_option=10, kode_soal="KS-02"
+        )
+
+    with pytest.raises(LmsValidationError, match="id_soal and id_option are required"):
+        await client.save_exam_option(
+            kelas_id=42, nomor_ujian="UTS-02", id_soal=1, id_option=" ", kode_soal="KS-02"
+        )
+
+    pdf_file = tmp_path / "tugas_rewind.pdf"
+    expected_bytes = b"%PDF-1.4\nmultipart-rewind-payload-check"
+    pdf_file.write_bytes(expected_bytes)
+
+    seen_bodies: list[bytes] = []
+
+    def _upload_handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(request.content)
+        if len(seen_bodies) == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.1"})
+        return httpx.Response(
+            200,
+            json={
+                "component": "ModulAkademik/Lms/KelasMahasiswa",
+                "props": {"flash": {"success": "Uploaded after retry"}, "errors": {}},
+                "url": "/kelas/2",
+                "version": "v1",
+            },
+        )
+
+    respx.post("https://lms.stmik-mi.ac.id/assignment_tugas").mock(side_effect=_upload_handler)
+
+    result = await client.submit_assignment(
+        tugas_id=1, kelas_id=2, sesi_id=3, jenis_tugas="upload", file_path=str(pdf_file)
+    )
+    assert result["flash"]["success"] == "Uploaded after retry"
+    assert len(seen_bodies) == 2
+    assert expected_bytes in seen_bodies[0]
+    assert expected_bytes in seen_bodies[1]
+
+    await client.aclose()
+
+
+@respx.mock
+async def test_request_inertia_patch_put_delete_and_exam_permit(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    client.store.save(SessionData(cookies={"XSRF-TOKEN": "x1", "lms_mi_session": "s1"}, inertia_version="v1"))
+    client.reload_session_from_store()
+
+    patch_route = respx.patch("https://lms.stmik-mi.ac.id/test/patch").mock(
+        return_value=httpx.Response(
+            200,
+            json={"component": "Test", "props": {"flash": {"success": "patched"}, "errors": {}}, "url": "/test", "version": "v1"},
+        )
+    )
+    put_route = respx.put("https://lms.stmik-mi.ac.id/test/put").mock(
+        return_value=httpx.Response(422, json={"errors": {"field": ["Invalid value"]}})
+    )
+    del_route = respx.delete("https://lms.stmik-mi.ac.id/test/del").mock(
+        return_value=httpx.Response(204)
+    )
+
+    p_res = await client.patch_inertia("/test/patch", json_body={"a": 1})
+    assert p_res["flash"]["success"] == "patched"
+    assert patch_route.calls[0].request.headers["x-xsrf-token"] == "x1"
+
+    with pytest.raises(LmsValidationError, match="Invalid value"):
+        await client.put_inertia("/test/put", json_body={"a": 2})
+    assert put_route.call_count == 1
+
+    d_res = await client.delete_inertia("/test/del")
+    assert d_res == {"ok": True, "status_code": 204}
+    assert del_route.call_count == 1
+
+    respx.get("https://lms.stmik-mi.ac.id/gate").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "component": "HomeGate/Index",
+                "props": {"auth": {"user": {"id": 1}}, "mahasiswa": {"nim": "23110533", "nama_mahasiswa": "RECHAN"}},
+                "url": "/gate",
+                "version": "v1",
+            },
+        )
+    )
+    permit_route = respx.post("https://lms.stmik-mi.ac.id/post/surat_izin_ujian").mock(
+        return_value=httpx.Response(
+            200,
+            json={"component": "SuratIzinUjian/Index", "props": {"flash": {"success": "Diajukan"}, "errors": {}}, "url": "/surat_izin_ujian", "version": "v1"},
+        )
+    )
+
+    permit_res = await client.submit_exam_permit(
+        kelas_id=99,
+        keterangan="Bentrok jadwal kerja",
+        signature_png_base64="AAAA",
+    )
+    assert permit_res["flash"]["success"] == "Diajukan"
+    sent_permit = json.loads(permit_route.calls[0].request.content.decode("utf-8"))
+    assert sent_permit == {
+        "nim": "23110533",
+        "nama_mahasiswa": "RECHAN",
+        "kelas_id": 99,
+        "keterangan": "Bentrok jadwal kerja",
+        "tanda_tangan": "data:image/png;base64,AAAA",
+    }
+
+    await client.aclose()

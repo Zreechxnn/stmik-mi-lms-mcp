@@ -43,6 +43,16 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MCP_OAUTH_CLIENT_SECRET",
         "MCP_OAUTH_CLIENT_REDIRECT_URIS",
         "MCP_OAUTH_DCR_ENABLED",
+        "MCP_OAUTH_PUBLIC_ACCESS",
+        "DATABASE_URL",
+        "DATABASE_SSL_MODE",
+        "DATABASE_POOL_MIN_SIZE",
+        "DATABASE_POOL_MAX_SIZE",
+        "CREDENTIAL_ENCRYPTION_KEY",
+        "LMS_EMAIL",
+        "LMS_PASSWORD",
+        "SIAKAD_BASE_URL",
+        "LMS_ALLOWED_DOMAINS",
         "VERCEL",
         "VERCEL_ENV",
         "VERCEL_PROJECT_PRODUCTION_URL",
@@ -203,9 +213,19 @@ def test_http_app_health_bearer_auth_and_streamable_mcp_tools() -> None:
         assert list_resp.status_code == 200
         list_data = _extract_jsonrpc_payload(list_resp.text, list_resp.headers.get("content-type", ""))
         tool_names = {tool["name"] for tool in list_data["result"]["tools"]}
-        assert {"lms_auth_status", "lms_get_dashboard", "lms_submit_assignment", "lms_enter_exam_room"}.issubset(
-            tool_names
-        )
+        assert {
+            "lms_auth_status",
+            "lms_get_dashboard",
+            "lms_submit_assignment",
+            "lms_enter_exam_room",
+            "lms_submit_exam_permit",
+            "lms_read_document",
+            "lms_search_materials",
+            "siakad_get_dashboard",
+            "siakad_submit_krs",
+            "siakad_cancel_payment",
+        }.issubset(tool_names)
+        assert len(tool_names) == 52
 
 
 def test_http_app_dns_rebinding_protection_when_allowed_hosts_set() -> None:
