@@ -9,9 +9,6 @@ import sys
 from typing import Any
 from urllib.parse import urlparse
 
-from playwright.async_api import Error as PlaywrightError
-from playwright.async_api import async_playwright
-
 from .config import Settings
 from .session_store import SessionData, SessionStore
 
@@ -61,10 +58,18 @@ async def login_via_firefox(
     ):
         raise RuntimeError(
             "Interactive Google SSO via Mozilla Firefox requires a desktop display "
-            "(DISPLAY/WAYLAND_DISPLAY not found). In Docker/headless deployments, "
-            "use lms_login_credentials with LMS_EMAIL/LMS_PASSWORD or mount a "
-            "pre-authenticated session.json to LMS_SESSION_PATH."
+            "(DISPLAY/WAYLAND_DISPLAY not found). In serverless/headless deployments, "
+            "use lms_login_credentials with LMS_EMAIL/LMS_PASSWORD."
         )
+
+    try:
+        from playwright.async_api import Error as PlaywrightError
+        from playwright.async_api import async_playwright
+    except ImportError as exc:
+        raise RuntimeError(
+            "Interactive Google SSO via Mozilla Firefox requires the optional 'browser' "
+            "dependency. Install with: uv sync --extra browser"
+        ) from exc
 
     settings.firefox_profile_dir.mkdir(parents=True, exist_ok=True)
     start_url = f"{settings.base_url}/auth/redirect" if auto_google else f"{settings.base_url}/login"

@@ -22,13 +22,34 @@ ALLOWED_EXAM_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
 DEFAULT_MAX_EXAM_BYTES: int = 5 * 1024 * 1024  # Matches LMS SoalUjianUpload 5MB .pdf limit
 
 
+def _is_vercel_env() -> bool:
+    return bool(_env_str("VERCEL") or _env_str("VERCEL_ENV"))
+
+
 def _default_session_path() -> Path:
+    if _is_vercel_env():
+        return Path("/tmp/stmik-mi-lms/session.json")
     base_dir = Path(os.environ.get("LOCALAPPDATA") or Path.home())
     return base_dir / "stmik-mi-lms" / "session.json"
 
 
 def _default_download_dir() -> Path:
+    if _is_vercel_env():
+        return Path("/tmp/stmik-mi-lms/downloads")
     return PROJECT_ROOT / "downloads"
+
+
+def _default_public_url() -> str | None:
+    explicit = _env_str("MCP_PUBLIC_URL")
+    if explicit:
+        return explicit
+    if _env_str("VERCEL_ENV") == "production":
+        prod_host = _env_str("VERCEL_PROJECT_PRODUCTION_URL")
+        if prod_host:
+            cleaned = prod_host.removeprefix("https://").removeprefix("http://").rstrip("/")
+            if cleaned:
+                return f"https://{cleaned}"
+    return None
 
 
 def _env_str(name: str, default: str | None = None) -> str | None:
@@ -75,6 +96,25 @@ def is_allowed_stmik_url(url: str) -> bool:
 
 
 McpTransport = Literal["stdio", "streamable-http", "sse"]
+_RESERVED_MCP_PATHS: frozenset[str] = frozenset(
+    {
+        "/",
+        "/health",
+        "/authorize",
+        "/token",
+        "/register",
+        "/revoke",
+        "/oauth/google/callback",
+    }
+)
+_LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def _clean_optional(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
 
 
 class Settings(BaseModel):
@@ -96,9 +136,11 @@ class Settings(BaseModel):
     request_timeout_seconds: float = 30.0
 
     mcp_transport: McpTransport = Field(
-        default_factory=lambda: (_env_str("MCP_TRANSPORT", "stdio") or "stdio").lower()  # type: ignore[return-value]
+        default_factory=lambda: (_env_str("MCP_TRANSPORT", "streamable-http" if _is_vercel_env() else "stdio") or "stdio").lower()  # type: ignore[return-value]
     )
-    mcp_host: str = Field(default_factory=lambda: _env_str("MCP_HOST", "127.0.0.1") or "127.0.0.1")
+    mcp_host: str = Field(
+        default_factory=lambda: _env_str("MCP_HOST", "0.0.0.0" if _is_vercel_env() else "127.0.0.1") or "127.0.0.1"
+    )
     mcp_port: int = Field(
         default_factory=lambda: _env_int("MCP_PORT", 8000, fallback_name="PORT"),
         ge=1,
@@ -110,10 +152,42 @@ class Settings(BaseModel):
         default_factory=lambda: _env_bool("MCP_ALLOW_UNAUTHENTICATED", False)
     )
     mcp_stateless_http: bool = Field(
-        default_factory=lambda: _env_bool("MCP_STATELESS_HTTP", False)
+        default_factory=lambda: _env_bool("MCP_STATELESS_HTTP", _is_vercel_env())
     )
     mcp_allowed_hosts: list[str] = Field(default_factory=lambda: _env_csv("MCP_ALLOWED_HOSTS"))
     mcp_allowed_origins: list[str] = Field(default_factory=lambda: _env_csv("MCP_ALLOWED_ORIGINS"))
+
+    mcp_public_url: str | None = Field(default_factory=_default_public_url)
+    google_client_id: str | None = Field(default_factory=lambda: _env_str("GOOGLE_CLIENT_ID"))
+    google_client_secret: str | None = Field(default_factory=lambda: _env_str("GOOGLE_CLIENT_SECRET"))
+    mcp_oauth_allowed_emails: list[str] = Field(
+        default_factory=lambda: _env_csv("MCP_OAUTH_ALLOWED_EMAILS")
+    )
+    mcp_oauth_signing_secret: str | None = Field(
+        default_factory=lambda: _env_str("MCP_OAUTH_SIGNING_SECRET")
+    )
+    mcp_oauth_client_id: str | None = Field(
+        default_factory=lambda: _env_str("MCP_OAUTH_CLIENT_ID")
+    )
+    mcp_oauth_client_secret: str | None = Field(
+        default_factory=lambda: _env_str("MCP_OAUTH_CLIENT_SECRET")
+    )
+    mcp_oauth_client_redirect_uris: list[str] = Field(
+        default_factory=lambda: _env_csv("MCP_OAUTH_CLIENT_REDIRECT_URIS")
+    )
+    mcp_oauth_dcr_enabled: bool = Field(
+        default_factory=lambda: _env_bool("MCP_OAUTH_DCR_ENABLED", True)
+    )
+    mcp_oauth_access_ttl_seconds: int = Field(
+        default_factory=lambda: _env_int("MCP_OAUTH_ACCESS_TTL_SECONDS", 3600),
+        ge=60,
+        le=86400,
+    )
+    mcp_oauth_refresh_ttl_seconds: int = Field(
+        default_factory=lambda: _env_int("MCP_OAUTH_REFRESH_TTL_SECONDS", 2592000),
+        ge=300,
+        le=31536000,
+    )
 
     @field_validator("base_url")
     @classmethod
@@ -131,28 +205,109 @@ class Settings(BaseModel):
         normalized = "/" + value.strip().lstrip("/")
         if len(normalized) > 1:
             normalized = normalized.rstrip("/")
-        if normalized in {"/", "/health"}:
-            raise ValueError("MCP_PATH cannot be '/' or '/health' (reserved for health probes).")
+        if normalized in _RESERVED_MCP_PATHS or normalized.startswith("/.well-known"):
+            raise ValueError(
+                f"MCP_PATH {normalized!r} is reserved for health probes or OAuth endpoints."
+            )
         return normalized
 
-    @field_validator("mcp_auth_token")
+    @field_validator(
+        "mcp_auth_token",
+        "google_client_id",
+        "google_client_secret",
+        "mcp_oauth_signing_secret",
+        "mcp_oauth_client_id",
+        "mcp_oauth_client_secret",
+    )
     @classmethod
-    def _normalize_auth_token(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        return cleaned if cleaned else None
+    def _normalize_optional_secret(cls, value: str | None) -> str | None:
+        return _clean_optional(value)
 
-    def validate_http_security(self) -> None:
-        """Fail closed if HTTP transport is enabled without authentication or explicit opt-out."""
-        if (
-            self.mcp_transport != "stdio"
-            and not self.mcp_auth_token
-            and not self.mcp_allow_unauthenticated
+    @field_validator("mcp_public_url")
+    @classmethod
+    def _validate_public_url(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional(value)
+        if cleaned is None:
+            return None
+        normalized = cleaned.rstrip("/")
+        parsed = urlparse(normalized)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            raise ValueError("MCP_PUBLIC_URL must include a valid hostname.")
+        if parsed.scheme != "https" and not (
+            parsed.scheme == "http" and host in _LOOPBACK_HOSTS
         ):
             raise ValueError(
+                "MCP_PUBLIC_URL must use HTTPS (HTTP is only allowed for localhost/127.0.0.1)."
+            )
+        if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            raise ValueError(
+                "MCP_PUBLIC_URL must be an origin URL without path, query, or fragment."
+            )
+        return normalized
+
+    @field_validator("mcp_oauth_allowed_emails")
+    @classmethod
+    def _normalize_allowed_emails(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw_email in value:
+            email = raw_email.strip().lower()
+            if not email:
+                continue
+            if "@" not in email or email.startswith("@") or email.endswith("@"):
+                raise ValueError(f"Invalid email in MCP_OAUTH_ALLOWED_EMAILS: {raw_email!r}")
+            if email not in seen:
+                seen.add(email)
+                normalized.append(email)
+        return normalized
+
+    @property
+    def oauth_enabled(self) -> bool:
+        """Return True when Google OAuth 2.1 proxy configuration is present."""
+        return bool(self.google_client_id or self.google_client_secret)
+
+    def validate_http_security(self) -> None:
+        """Fail closed if HTTP transport lacks valid Bearer or OAuth configuration."""
+        if self.mcp_transport == "stdio":
+            return
+
+        if bool(self.mcp_oauth_client_id) != bool(self.mcp_oauth_client_secret):
+            raise ValueError(
+                "MCP_OAUTH_CLIENT_ID and MCP_OAUTH_CLIENT_SECRET must both be set together."
+            )
+
+        if self.oauth_enabled:
+            missing: list[str] = []
+            if not self.google_client_id:
+                missing.append("GOOGLE_CLIENT_ID")
+            if not self.google_client_secret:
+                missing.append("GOOGLE_CLIENT_SECRET")
+            if not self.mcp_public_url:
+                missing.append("MCP_PUBLIC_URL")
+            if not self.mcp_oauth_signing_secret:
+                missing.append("MCP_OAUTH_SIGNING_SECRET")
+            if not self.mcp_oauth_allowed_emails:
+                missing.append("MCP_OAUTH_ALLOWED_EMAILS")
+            if missing:
+                raise ValueError(
+                    "Google OAuth 2.1 requires the following environment variables: "
+                    + ", ".join(missing)
+                )
+            if len(self.mcp_oauth_signing_secret or "") < 32:
+                raise ValueError(
+                    "MCP_OAUTH_SIGNING_SECRET must be at least 32 characters long."
+                )
+            if not self.mcp_oauth_dcr_enabled and not self.mcp_oauth_client_id:
+                raise ValueError(
+                    "Enable MCP_OAUTH_DCR_ENABLED=true or set MCP_OAUTH_CLIENT_ID and MCP_OAUTH_CLIENT_SECRET."
+                )
+            return
+
+        if not self.mcp_auth_token and not self.mcp_allow_unauthenticated:
+            raise ValueError(
                 "MCP_AUTH_TOKEN is required when running over HTTP transport "
-                f"({self.mcp_transport!r}). Set MCP_AUTH_TOKEN, or set "
+                f"({self.mcp_transport!r}). Set MCP_AUTH_TOKEN, configure Google OAuth, or set "
                 "MCP_ALLOW_UNAUTHENTICATED=true only behind a trusted reverse proxy or private network."
             )
 
