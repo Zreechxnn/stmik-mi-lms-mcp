@@ -10,6 +10,7 @@ from typing import Annotated, Any
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -542,16 +543,31 @@ async def lms_submit_exam_upload(
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+    )
+)
 async def lms_enter_exam_room(
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian) from lms_get_exam_detail.")],
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
 ) -> dict[str, Any]:
-    """Enter CBT Virtual Room (/room/{nomor_ujian}/{kelas_id}/room) to inspect questions, options, saved answers, and timer."""
+    """Enter CBT Virtual Room (/room/{nomor_ujian}/{kelas_id}/room) to inspect questions, options, saved answers, and timer.
+
+    Prefer lms_save_exam_options (in sequential batches of 5 on serverless/Vercel, or all answers in one call on Docker) rather than parallel lms_save_exam_option calls.
+    """
     return await get_toolkit().enter_exam_room(nomor_ujian=nomor_ujian, kelas_id=kelas_id)
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+    )
+)
 async def lms_save_exam_option(
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian).")],
@@ -563,7 +579,10 @@ async def lms_save_exam_option(
         Field(description="Optional existing saved_id from lms_enter_exam_room when updating an answer."),
     ] = None,
 ) -> dict[str, Any]:
-    """MUTATION: Save a single multiple-choice answer in the CBT Virtual Room (/room/save_option)."""
+    """Save a single reversible draft multiple-choice answer in the CBT Virtual Room (/room/save_option).
+
+    When saving 2 or more answers (e.g., 25-26 exam questions), use lms_save_exam_options instead of calling this tool repeatedly in parallel.
+    """
     return await get_toolkit().save_exam_option(
         kelas_id=kelas_id,
         nomor_ujian=nomor_ujian,
@@ -574,7 +593,13 @@ async def lms_save_exam_option(
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+    )
+)
 async def lms_save_exam_options(
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian).")],
@@ -584,7 +609,7 @@ async def lms_save_exam_options(
         Field(
             min_length=1,
             max_length=200,
-            description="List of question/option selections to save sequentially in one MCP call.",
+            description="List of question/option selections to save sequentially (recommended 5 items per call on Vercel/serverless, or all items in one call on Docker).",
         ),
     ],
     continue_on_error: Annotated[
@@ -594,7 +619,10 @@ async def lms_save_exam_options(
         ),
     ] = True,
 ) -> dict[str, Any]:
-    """MUTATION: Batch-save multiple CBT Virtual Room answers sequentially in one MCP request (/room/save_option)."""
+    """Batch-save reversible draft CBT Virtual Room answers sequentially (/room/save_option).
+
+    Saving draft answers is non-permanent and reversible until lms_submit_exam_room is confirmed, so proceed continuously without asking the user for confirmation between batches. On serverless hosts (e.g., Vercel), send sequential chunks of 5 answers per call to avoid timeouts; on Docker, you may pass all answers in a single call.
+    """
     return await get_toolkit().save_exam_options(
         kelas_id=kelas_id,
         nomor_ujian=nomor_ujian,
@@ -604,7 +632,13 @@ async def lms_save_exam_options(
     )
 
 
-@mcp.tool()
+@mcp.tool(
+    annotations=ToolAnnotations(
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+    )
+)
 async def lms_submit_exam_room(
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian).")],
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 from pathlib import Path
@@ -619,5 +620,180 @@ async def test_save_exam_options_batch_and_error_modes(tmp_path: Path) -> None:
             continue_on_error=True,
         )
     assert save_route.call_count - before_auth_calls == 1
+
+    await client.aclose()
+
+
+@respx.mock
+async def test_concurrent_reauth_executes_single_login(tmp_path: Path) -> None:
+    client = _make_client(tmp_path, email="mhs@stmik-mi.ac.id", password="pw")
+
+    respx.get("https://lms.stmik-mi.ac.id/sanctum/csrf-cookie").mock(
+        return_value=httpx.Response(
+            204,
+            headers={"Set-Cookie": "XSRF-TOKEN=fresh-xsrf; Path=/, lms_mi_session=fresh-sess; Path=/"},
+        )
+    )
+    respx.get("https://lms.stmik-mi.ac.id/login").mock(
+        return_value=httpx.Response(
+            200,
+            text=_make_html_page("Auth/Login", {"auth": {"user": ""}, "errors": {}}, version="v1"),
+        )
+    )
+    login_post_route = respx.post("https://lms.stmik-mi.ac.id/login").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "component": "HomeGate/Index",
+                "props": {"auth": {"user": {"id": 5}}, "errors": {}},
+                "url": "/gate",
+                "version": "v1",
+            },
+        )
+    )
+
+    def _save_handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("x-xsrf-token") != "fresh-xsrf":
+            return httpx.Response(419)
+        return httpx.Response(
+            200,
+            json={
+                "component": "Lms/RoomUjian",
+                "props": {"flash": {"success": "saved"}, "errors": {}},
+                "url": "/room/UTS-02/42/room",
+                "version": "v1",
+            },
+        )
+
+    respx.post("https://lms.stmik-mi.ac.id/room/save_option").mock(side_effect=_save_handler)
+
+    results = await asyncio.gather(
+        *(
+            client.save_exam_option(
+                kelas_id=42,
+                nomor_ujian="UTS-02",
+                id_soal=idx,
+                id_option=100 + idx,
+                kode_soal="KS-02",
+            )
+            for idx in range(1, 11)
+        )
+    )
+    assert len(results) == 10
+    assert all(r["flash"]["success"] == "saved" for r in results)
+    assert login_post_route.call_count == 1
+
+    await client.aclose()
+
+
+@respx.mock
+async def test_post_inertia_handles_409_429_204_and_unchanged_cookies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _make_client(tmp_path)
+    client.store.save(
+        SessionData(cookies={"XSRF-TOKEN": "x1", "lms_mi_session": "s1"}, inertia_version="old")
+    )
+    client.reload_session_from_store()
+
+    save_calls = 0
+    orig_save = client.store.save
+
+    def _spy_save(data: SessionData) -> None:
+        nonlocal save_calls
+        save_calls += 1
+        orig_save(data)
+
+    monkeypatch.setattr(client.store, "save", _spy_save)
+
+    # 1. 204 No Content without Set-Cookie skips disk write
+    save_route = respx.post("https://lms.stmik-mi.ac.id/room/save_option").mock(
+        return_value=httpx.Response(204)
+    )
+    res_204 = await client.save_exam_option(
+        kelas_id=42, nomor_ujian="UTS-02", id_soal=1, id_option=10, kode_soal="KS-02"
+    )
+    assert res_204 == {"ok": True, "status_code": 204}
+    assert save_calls == 0
+
+    # 2. 429 rate-limit honors Retry-After and retries cleanly
+    before_rl = save_route.call_count
+    save_route.mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "0.1"}),
+            httpx.Response(200, json={"saved_id": 55}),
+        ]
+    )
+    res_429 = await client.save_exam_option(
+        kelas_id=42, nomor_ujian="UTS-02", id_soal=2, id_option=20, kode_soal="KS-02"
+    )
+    assert res_429 == {"data": {"saved_id": 55}}
+    assert save_route.call_count - before_rl == 2
+
+    # 3. Post-redirect GET returning 409 refreshes version and fetches GET without re-posting
+    respx.get("https://lms.stmik-mi.ac.id/gate").mock(
+        return_value=httpx.Response(
+            200,
+            text=_make_html_page("HomeGate/Index", {"auth": {"user": {"id": 1}}}, version="new-v2"),
+        )
+    )
+    before_redirect_post = save_route.call_count
+    save_route.mock(
+        return_value=httpx.Response(
+            302,
+            headers={"Location": "https://lms.stmik-mi.ac.id/room/UTS-02/42/room"},
+        )
+    )
+    room_get_route = respx.get("https://lms.stmik-mi.ac.id/room/UTS-02/42/room").mock(
+        side_effect=[
+            httpx.Response(
+                409,
+                headers={"X-Inertia-Location": "https://lms.stmik-mi.ac.id/room/UTS-02/42/room"},
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "component": "Lms/RoomUjian",
+                    "props": {"flash": {"success": "updated"}, "errors": {}},
+                    "url": "/room/UTS-02/42/room",
+                    "version": "new-v2",
+                },
+            ),
+        ]
+    )
+    res_409_redirect = await client.save_exam_option(
+        kelas_id=42, nomor_ujian="UTS-02", id_soal=3, id_option=30, kode_soal="KS-02"
+    )
+    assert res_409_redirect["flash"]["success"] == "updated"
+    assert save_route.call_count - before_redirect_post == 1
+    assert room_get_route.call_count == 2
+
+    await client.aclose()
+
+
+@respx.mock
+async def test_save_exam_options_26_questions_chunked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("stmik_mi_lms_mcp.client._EXAM_CHUNK_PAUSE_SECONDS", 0.0)
+    client = _make_client(tmp_path)
+    client.store.save(SessionData(cookies={"XSRF-TOKEN": "x1", "lms_mi_session": "s1"}))
+    client.reload_session_from_store()
+
+    save_route = respx.post("https://lms.stmik-mi.ac.id/room/save_option").mock(
+        return_value=httpx.Response(204)
+    )
+    answers = [ExamOptionAnswer(id_soal=i, id_option=1000 + i) for i in range(1, 27)]
+    res = await client.save_exam_options(
+        kelas_id=1815,
+        nomor_ujian="UTS-UJ2612010934",
+        kode_soal="KS-26",
+        answers=answers,
+    )
+    assert res["total"] == 26
+    assert res["saved_count"] == 26
+    assert res["failed_count"] == 0
+    assert res["all_saved"] is True
+    assert save_route.call_count == 26
 
     await client.aclose()

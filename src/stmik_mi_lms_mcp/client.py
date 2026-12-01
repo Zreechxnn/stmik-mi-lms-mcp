@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
@@ -29,6 +30,10 @@ _DATA_PAGE_RE = re.compile(r'data-page="([^"]+)"')
 _FILENAME_STAR_RE = re.compile(r"filename\*\s*=\s*UTF-8''([^;]+)", re.IGNORECASE)
 _FILENAME_PLAIN_RE = re.compile(r'filename\s*=\s*"?([^";]+)"?', re.IGNORECASE)
 _INVALID_WIN_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_EXAM_BATCH_CHUNK_SIZE = 5
+_EXAM_CHUNK_PAUSE_SECONDS = 0.05
+_RATE_LIMIT_MAX_RETRIES = 2
+_RATE_LIMIT_MAX_WAIT_SECONDS = 3.0
 
 
 class LmsError(Exception):
@@ -112,6 +117,25 @@ def _validate_exam_identifiers(nomor_ujian: str, kode_soal: str) -> tuple[str, s
     return cleaned_nomor, cleaned_kode
 
 
+def _retry_after_seconds(response: httpx.Response, attempt: int) -> float:
+    raw = response.headers.get("retry-after", "").strip()
+    if raw:
+        try:
+            return max(0.1, min(float(raw), _RATE_LIMIT_MAX_WAIT_SECONDS))
+        except ValueError:
+            pass
+    return min(1.0 * (attempt + 1), _RATE_LIMIT_MAX_WAIT_SECONDS)
+
+
+def _rewind_upload_files(files: dict[str, Any] | None) -> None:
+    if not files:
+        return
+    for item in files.values():
+        handle = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+        if hasattr(handle, "seek"):
+            handle.seek(0)
+
+
 class ExamOptionAnswer(BaseModel):
     """Single multiple-choice answer entry for batch CBT Virtual Room saving."""
 
@@ -131,6 +155,10 @@ class LmsClient:
         self.store = store
         self._session: SessionData = store.load()
         self._http: httpx.AsyncClient | None = None
+        # Lock order invariant: _mutation_lock -> _auth_lock (never reverse).
+        self._auth_lock = asyncio.Lock()
+        self._mutation_lock = asyncio.Lock()
+        self._auth_generation = 0
 
     def _cookie_domain(self) -> str:
         return urlparse(self.settings.base_url).hostname or "lms.stmik-mi.ac.id"
@@ -150,6 +178,7 @@ class LmsClient:
     def reload_session_from_store(self) -> None:
         """Refresh in-memory cookies after external login (e.g., Firefox SSO)."""
         self._session = self.store.load()
+        self._auth_generation += 1
         if self._http is not None:
             self._http.cookies.clear()
             domain = self._cookie_domain()
@@ -171,6 +200,8 @@ class LmsClient:
                 continue
             if cookie.name and cookie.value is not None:
                 merged[cookie.name] = cookie.value
+        if merged == self._session.cookies:
+            return
         self._session = SessionData(
             cookies=merged,
             inertia_version=self._session.inertia_version,
@@ -312,18 +343,22 @@ class LmsClient:
         self._parse_inertia_response(response)
 
     async def _with_reauth(self, operation: Any) -> Any:
+        gen_before = self._auth_generation
         try:
             return await operation()
         except SessionExpiredError:
             if not (self.settings.email and self.settings.password):
                 raise
-            await self.login_with_credentials(self.settings.email, self.settings.password)
+            async with self._auth_lock:
+                if self._auth_generation == gen_before:
+                    await self._login_with_credentials_unlocked(
+                        self.settings.email, self.settings.password
+                    )
             return await operation()
 
-    async def login_with_credentials(
+    async def _login_with_credentials_unlocked(
         self, email: str, password: str, remember: bool = True
     ) -> dict[str, Any]:
-        """Authenticate using email and password via Sanctum CSRF + Inertia POST /login."""
         if not email or not password:
             raise LmsAuthError("Email and password are required for credential login.")
 
@@ -353,26 +388,38 @@ class LmsClient:
         if not isinstance(auth_user, dict) or not auth_user:
             raise LmsAuthError("Login succeeded but authenticated user props were empty.")
 
+        self._auth_generation += 1
         return {
             "authenticated": True,
             "user": auth_user,
             "component": page.get("component"),
         }
 
+    async def login_with_credentials(
+        self, email: str, password: str, remember: bool = True
+    ) -> dict[str, Any]:
+        """Authenticate using email and password via Sanctum CSRF + Inertia POST /login."""
+        async with self._auth_lock:
+            return await self._login_with_credentials_unlocked(
+                email, password, remember=remember
+            )
+
     async def logout(self) -> dict[str, Any]:
         """Log out from LMS and clear local session storage."""
-        try:
-            await self._send_same_origin(
-                "POST",
-                "/logout",
-                headers=self._inertia_headers(),
-                allow_login_redirect=True,
-            )
-        finally:
-            self._session = SessionData()
-            self.store.clear()
-            if self._http is not None:
-                self._http.cookies.clear()
+        async with self._auth_lock:
+            try:
+                await self._send_same_origin(
+                    "POST",
+                    "/logout",
+                    headers=self._inertia_headers(),
+                    allow_login_redirect=True,
+                )
+            finally:
+                self._session = SessionData()
+                self._auth_generation += 1
+                self.store.clear()
+                if self._http is not None:
+                    self._http.cookies.clear()
         return {"logged_out": True}
 
     async def get_inertia(self, path: str) -> dict[str, Any]:
@@ -426,15 +473,35 @@ class LmsClient:
     ) -> dict[str, Any]:
         """Submit an Inertia POST form/payload and validate flash/errors."""
 
+        async def _send_with_rate_limit_retry() -> httpx.Response:
+            for attempt in range(_RATE_LIMIT_MAX_RETRIES + 1):
+                _rewind_upload_files(files)
+                resp = await self._send_same_origin(
+                    "POST",
+                    path,
+                    headers=self._inertia_headers(),
+                    json_body=json_body,
+                    data=data,
+                    files=files,
+                )
+                if resp.status_code != 429 or attempt >= _RATE_LIMIT_MAX_RETRIES:
+                    return resp
+                await asyncio.sleep(_retry_after_seconds(resp, attempt))
+            raise AssertionError("unreachable")  # pragma: no cover
+
         async def _run() -> dict[str, Any]:
-            resp = await self._send_same_origin(
-                "POST",
-                path,
-                headers=self._inertia_headers(),
-                json_body=json_body,
-                data=data,
-                files=files,
-            )
+            resp = await _send_with_rate_limit_retry()
+            if resp.status_code == 409:
+                redirected_to_get = resp.request.method == "GET"
+                inertia_loc = resp.headers.get("x-inertia-location")
+                await self._refresh_inertia_version()
+                if redirected_to_get and inertia_loc:
+                    resp = await self._send_same_origin(
+                        "GET", inertia_loc, headers=self._inertia_headers()
+                    )
+                elif not redirected_to_get:
+                    resp = await _send_with_rate_limit_retry()
+
             if resp.status_code == 422:
                 try:
                     err_json = resp.json()
@@ -445,11 +512,14 @@ class LmsClient:
             if resp.status_code >= 400:
                 raise LmsHttpError(f"POST {path} failed with HTTP {resp.status_code}")
 
+            if resp.status_code == 204 or not resp.content.strip():
+                return {"ok": True, "status_code": resp.status_code}
+
             content_type = resp.headers.get("content-type", "")
             if "application/json" in content_type:
                 try:
                     payload = resp.json()
-                    if isinstance(payload, dict) and "props" not in payload:
+                    if not isinstance(payload, dict) or "props" not in payload:
                         return {"data": payload}
                 except ValueError:
                     pass
@@ -465,7 +535,8 @@ class LmsClient:
                 "url": page.get("url"),
             }
 
-        return await self._with_reauth(_run)
+        async with self._mutation_lock:
+            return await self._with_reauth(_run)
 
     async def download_file(
         self, url_or_path: str, *, target_filename: str | None = None
@@ -690,7 +761,9 @@ class LmsClient:
         saved_count = 0
         failed_count = 0
 
-        for item in parsed_answers:
+        for idx, item in enumerate(parsed_answers):
+            if idx > 0 and idx % _EXAM_BATCH_CHUNK_SIZE == 0:
+                await asyncio.sleep(_EXAM_CHUNK_PAUSE_SECONDS)
             try:
                 response = await self._post_exam_option(
                     kelas_id=kelas_id,
@@ -751,10 +824,7 @@ class LmsClient:
         kode_soal: str,
     ) -> dict[str, Any]:
         """Permanently finalize and submit all answers in the CBT Virtual Room (/room/submit)."""
-        cleaned_nomor = nomor_ujian.strip()
-        cleaned_kode = kode_soal.strip()
-        if not cleaned_nomor or not cleaned_kode:
-            raise LmsValidationError("nomor_ujian and kode_soal are required.")
+        cleaned_nomor, cleaned_kode = _validate_exam_identifiers(nomor_ujian, kode_soal)
         return await self.post_inertia(
             "/room/submit",
             json_body={

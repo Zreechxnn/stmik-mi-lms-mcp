@@ -57,6 +57,18 @@ async def test_expected_mcp_tools_registered() -> None:
     }
     assert expected.issubset(names)
 
+    by_name = {tool.name: tool for tool in tools}
+    assert by_name["lms_enter_exam_room"].annotations is not None
+    assert by_name["lms_enter_exam_room"].annotations.read_only_hint is True
+    assert by_name["lms_save_exam_option"].annotations is not None
+    assert by_name["lms_save_exam_option"].annotations.destructive_hint is False
+    assert by_name["lms_save_exam_option"].annotations.idempotent_hint is True
+    assert by_name["lms_save_exam_options"].annotations is not None
+    assert by_name["lms_save_exam_options"].annotations.destructive_hint is False
+    assert by_name["lms_save_exam_options"].annotations.idempotent_hint is True
+    assert by_name["lms_submit_exam_room"].annotations is not None
+    assert by_name["lms_submit_exam_room"].annotations.destructive_hint is True
+
 
 @respx.mock
 async def test_toolkit_auth_status_and_class_detail_filtering(tmp_path: Path) -> None:
