@@ -27,6 +27,35 @@ _MCP_HEADERS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "MCP_TRANSPORT",
+        "MCP_HOST",
+        "MCP_PORT",
+        "PORT",
+        "MCP_PATH",
+        "MCP_AUTH_TOKEN",
+        "MCP_ALLOW_UNAUTHENTICATED",
+        "MCP_STATELESS_HTTP",
+        "MCP_ALLOWED_HOSTS",
+        "MCP_ALLOWED_ORIGINS",
+        "MCP_PUBLIC_URL",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "MCP_OAUTH_ALLOWED_EMAILS",
+        "MCP_OAUTH_SIGNING_SECRET",
+        "MCP_OAUTH_CLIENT_ID",
+        "MCP_OAUTH_CLIENT_SECRET",
+        "MCP_OAUTH_CLIENT_REDIRECT_URIS",
+        "MCP_OAUTH_DCR_ENABLED",
+        "VERCEL",
+        "VERCEL_ENV",
+        "VERCEL_PROJECT_PRODUCTION_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
 def _pkce_pair() -> tuple[str, str]:
     verifier = "test-pkce-code-verifier-with-sufficient-entropy-1234567890"
     challenge = base64.urlsafe_b64encode(
@@ -168,10 +197,12 @@ def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
             "/register",
             json={
                 "client_name": "Gemini Web",
-                "redirect_uris": ["https://gemini.google.com/oauth/callback"],
+                "redirect_uris": ["https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test"],
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
                 "token_endpoint_auth_method": "client_secret_post",
+                "application_type": None,
+                "scope": "openid email",
             },
         )
         assert reg_resp.status_code == 201
@@ -186,7 +217,7 @@ def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
             "/authorize",
             params={
                 "client_id": client_creds["client_id"],
-                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "redirect_uri": "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test",
                 "response_type": "code",
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
@@ -230,7 +261,7 @@ def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
             assert sent_form["code_verifier"]
 
             redir = urlparse(cb_resp.headers["location"])
-            assert f"{redir.scheme}://{redir.netloc}{redir.path}" == "https://gemini.google.com/oauth/callback"
+            assert f"{redir.scheme}://{redir.netloc}{redir.path}" == "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test"
             redir_qs = parse_qs(redir.query)
             assert redir_qs["state"] == ["client-state-xyz"]
             mcp_code = redir_qs["code"][0]
@@ -242,7 +273,7 @@ def test_stateless_dcr_cross_instance_google_oauth_and_mcp_tools() -> None:
             data={
                 "grant_type": "authorization_code",
                 "code": mcp_code,
-                "redirect_uri": "https://gemini.google.com/oauth/callback",
+                "redirect_uri": "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test",
                 "client_id": client_creds["client_id"],
                 "client_secret": client_creds["client_secret"],
                 "code_verifier": verifier,
@@ -316,6 +347,21 @@ def test_static_oauth_client_basic_auth_and_redirect_guard() -> None:
             )
             assert bad_redir.status_code == 400
             assert bad_redir.json()["error"] == "invalid_request"
+
+            # Trusted Gemini user-bound custom MCP redirect passes
+            gemini_auth_resp = client.get(
+                "/authorize",
+                params={
+                    "client_id": "chatgpt-static-client",
+                    "redirect_uri": "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-13cdcfc38d586c0df76ddfc2",
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "g1",
+                },
+                follow_redirects=False,
+            )
+            assert gemini_auth_resp.status_code == 302
 
             # Trusted ChatGPT connector redirect passes
             auth_resp = client.get(
