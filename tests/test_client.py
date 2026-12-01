@@ -11,6 +11,7 @@ import pytest
 import respx
 
 from stmik_mi_lms_mcp.client import (
+    ExamOptionAnswer,
     LmsAuthError,
     LmsClient,
     LmsHttpError,
@@ -518,5 +519,105 @@ async def test_exam_upload_and_room_endpoints(tmp_path: Path) -> None:
         "kelas_id": 42,
         "kode_soal": "KS-02",
     }
+
+    await client.aclose()
+
+
+@respx.mock
+async def test_save_exam_options_batch_and_error_modes(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+    client.store.save(SessionData(cookies={"XSRF-TOKEN": "x1", "lms_mi_session": "s1"}))
+    client.reload_session_from_store()
+
+    with pytest.raises(LmsValidationError, match="At least one answer"):
+        await client.save_exam_options(
+            kelas_id=42, nomor_ujian="UTS-02", kode_soal="KS-02", answers=[]
+        )
+
+    with pytest.raises(LmsValidationError, match="nomor_ujian and kode_soal"):
+        await client.save_exam_options(
+            kelas_id=42,
+            nomor_ujian=" ",
+            kode_soal="KS-02",
+            answers=[ExamOptionAnswer(id_soal=1, id_option=10)],
+        )
+
+    save_route = respx.post("https://lms.stmik-mi.ac.id/room/save_option").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={"component": "Lms/RoomUjian", "props": {"flash": {"success": "ok-1"}, "errors": {}}, "url": "/room/UTS-02/42/room", "version": "v1"},
+            ),
+            httpx.Response(
+                422,
+                json={"errors": {"id_option": ["Option tidak valid"]}},
+            ),
+            httpx.Response(
+                200,
+                json={"component": "Lms/RoomUjian", "props": {"flash": {}, "errors": {}}, "url": "/room/UTS-02/42/room", "version": "v1"},
+            ),
+        ]
+    )
+
+    batch_res = await client.save_exam_options(
+        kelas_id=42,
+        nomor_ujian="UTS-02",
+        kode_soal="KS-02",
+        answers=[
+            ExamOptionAnswer(id_soal=1, id_option=101, saved_id=9),
+            ExamOptionAnswer(id_soal=2, id_option=999),
+            ExamOptionAnswer(id_soal=3, id_option=303),
+        ],
+        continue_on_error=True,
+    )
+    assert batch_res["total"] == 3
+    assert batch_res["saved_count"] == 2
+    assert batch_res["failed_count"] == 1
+    assert batch_res["all_saved"] is False
+    assert batch_res["results"][0] == {
+        "id_soal": 1,
+        "id_option": 101,
+        "saved_id": 9,
+        "ok": True,
+        "flash": {"success": "ok-1"},
+    }
+    assert batch_res["results"][1]["ok"] is False
+    assert "Option tidak valid" in batch_res["results"][1]["error"]
+    assert batch_res["results"][2] == {"id_soal": 3, "id_option": 303, "ok": True}
+    assert save_route.call_count == 3
+
+    # continue_on_error=False aborts on first LmsError
+    save_route.mock(
+        return_value=httpx.Response(422, json={"errors": {"id_soal": ["Soal invalid"]}})
+    )
+    before_abort_calls = save_route.call_count
+    with pytest.raises(LmsValidationError, match="Soal invalid"):
+        await client.save_exam_options(
+            kelas_id=42,
+            nomor_ujian="UTS-02",
+            kode_soal="KS-02",
+            answers=[
+                ExamOptionAnswer(id_soal=1, id_option=101),
+                ExamOptionAnswer(id_soal=2, id_option=202),
+            ],
+            continue_on_error=False,
+        )
+    assert save_route.call_count - before_abort_calls == 1
+
+    # SessionExpiredError fails fast even when continue_on_error=True
+    save_route.mock(return_value=httpx.Response(401))
+    before_auth_calls = save_route.call_count
+    with pytest.raises(SessionExpiredError):
+        await client.save_exam_options(
+            kelas_id=42,
+            nomor_ujian="UTS-02",
+            kode_soal="KS-02",
+            answers=[
+                ExamOptionAnswer(id_soal=1, id_option=101),
+                ExamOptionAnswer(id_soal=2, id_option=202),
+            ],
+            continue_on_error=True,
+        )
+    assert save_route.call_count - before_auth_calls == 1
 
     await client.aclose()

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
 import respx
 
 from stmik_mi_lms_mcp.config import Settings
@@ -44,6 +45,7 @@ async def test_expected_mcp_tools_registered() -> None:
         "lms_submit_exam_upload",
         "lms_enter_exam_room",
         "lms_save_exam_option",
+        "lms_save_exam_options",
         "lms_submit_exam_room",
         "lms_get_krs_history",
         "lms_get_profile",
@@ -277,5 +279,56 @@ async def test_toolkit_exam_room_submit_confirmation_guard(tmp_path: Path) -> No
     assert final["submitted"] is True
     assert final["flash"]["success"] == "Ujian disubmit"
     assert submit_route.call_count == 1
+
+    await tk.aclose()
+
+
+@respx.mock
+async def test_mcp_tool_save_exam_options_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tk = _make_toolkit(tmp_path)
+    monkeypatch.setattr("stmik_mi_lms_mcp.server.get_toolkit", lambda: tk)
+
+    save_route = respx.post("https://lms.stmik-mi.ac.id/room/save_option").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "component": "Lms/RoomUjian",
+                "props": {"flash": {"success": "Saved"}, "errors": {}},
+                "url": "/room/UTS-02/42/room",
+                "version": "v1",
+            },
+        )
+    )
+
+    result = await mcp.call_tool(
+        "lms_save_exam_options",
+        {
+            "kelas_id": 42,
+            "nomor_ujian": "UTS-02",
+            "kode_soal": "KS-02",
+            "answers": [
+                {"id_soal": 1, "id_option": 101},
+                {"id_soal": 2, "id_option": 202, "saved_id": 77},
+            ],
+        },
+    )
+    assert result.is_error is False
+    structured = result.structured_content
+    assert structured is not None
+    assert structured["total"] == 2
+    assert structured["saved_count"] == 2
+    assert structured["failed_count"] == 0
+    assert structured["all_saved"] is True
+    assert save_route.call_count == 2
+    assert json.loads(save_route.calls[1].request.content) == {
+        "saved_id": 77,
+        "kelas_id": 42,
+        "nomor_ujian": "UTS-02",
+        "id_soal": 2,
+        "id_option": 202,
+        "kode_soal": "KS-02",
+    }
 
     await tk.aclose()

@@ -1,0 +1,26 @@
+services:
+  stmik-mi-lms-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: stmik-mi-lms-mcp
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MCP_TRANSPORT: streamable-http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: ${MCP_PORT:-8000}
+      MCP_PATH: ${MCP_PATH:-/mcp}
+      MCP_STATELESS_HTTP: ${MCP_STATELESS_HTTP:-false}
+      LMS_DOWNLOAD_DIR: /data/downloads
+      LMS_SESSION_PATH: /data/session.json
+    ports:
+      - "${MCP_BIND_IP:-127.0.0.1}:${MCP_PORT:-8000}:${MCP_PORT:-8000}"
+    volumes:
+      - ./data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

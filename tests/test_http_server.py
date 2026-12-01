@@ -232,6 +232,11 @@ def test_http_app_dns_rebinding_protection_when_allowed_hosts_set() -> None:
         )
         assert rejected.status_code == 421
 
+        # Docker HEALTHCHECK hits 127.0.0.1/localhost even when MCP_ALLOWED_HOSTS is restricted
+        health_local = client.get("/health", headers={"Host": "127.0.0.1:8000"})
+        assert health_local.status_code == 200
+        assert health_local.json()["status"] == "ok"
+
 
 async def test_firefox_sso_fails_gracefully_in_headless_linux(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

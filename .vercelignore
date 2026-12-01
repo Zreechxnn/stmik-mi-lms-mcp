@@ -13,3 +13,7 @@ downloads/
 session.json
 tests/
 *.log
+client_secret*.json
+Dockerfile
+docker-compose.yml
+.dockerignore
