@@ -1,4 +1,4 @@
-"""MCPServer exposing STMIK-MI LMS tools to Antigravity."""
+"""MCPServer exposing STMIK-MI LMS and SIAKAD tools over stdio and remote HTTP."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import argparse
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
@@ -15,415 +15,83 @@ from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .auth_firefox import login_via_firefox
-from .client import ExamOptionAnswer, LmsClient, LmsError, LmsHttpError, SessionExpiredError
+from .auth_firefox import FirefoxAuthService
+from .client import (
+    EdomAnswerItem,
+    EdomSpecialAnswerItem,
+    ExamOptionAnswer,
+    KrsCourseItem,
+    PaymentAllocationItem,
+)
 from .config import Settings
-from .http_app import build_http_app
-from .session_store import SessionStore
-
-
-class LmsToolkit:
-    """Service layer backing MCP tool calls for STMIK-MI LMS."""
-
-    def __init__(self, settings: Settings | None = None) -> None:
-        self.settings = settings or Settings()
-        self.store = SessionStore(self.settings.session_path)
-        self.client = LmsClient(self.settings, self.store)
-
-    async def aclose(self) -> None:
-        """Close underlying HTTP resources."""
-        await self.client.aclose()
-
-    async def auth_status(self) -> dict[str, Any]:
-        """Return current authentication state, user profile summary, and perwalian status."""
-        try:
-            gate = await self.client.get_inertia("/gate")
-        except SessionExpiredError:
-            return {
-                "authenticated": False,
-                "has_saved_credentials": bool(
-                    self.settings.email and self.settings.password
-                ),
-                "message": (
-                    "Not authenticated. Call lms_login_google (Mozilla Firefox SSO) "
-                    "or lms_login_credentials."
-                ),
-            }
-
-        props = gate.get("props") or {}
-        auth_user = (props.get("auth") or {}).get("user") or {}
-        mahasiswa = props.get("mahasiswa") or {}
-        info: dict[str, Any] = {}
-        try:
-            raw_info = await self.client.get_json("/akademik/mahasiswa/informasi_kelas")
-            if isinstance(raw_info, dict):
-                info = raw_info
-        except LmsError:
-            info = {}
-
-        return {
-            "authenticated": True,
-            "component": gate.get("component"),
-            "user": {
-                "id": auth_user.get("id"),
-                "name": auth_user.get("name"),
-                "email": auth_user.get("email"),
-                "type_user_id": auth_user.get("type_user_id"),
-                "roles": auth_user.get("roles"),
-            },
-            "mahasiswa": mahasiswa,
-            "perwalian": info.get("perwalian"),
-        }
-
-    async def login_google(
-        self, *, auto_google: bool = True, timeout_seconds: int = 180
-    ) -> dict[str, Any]:
-        """Run interactive Google SSO login using Mozilla Firefox and reload session."""
-        result = await login_via_firefox(
-            self.settings,
-            self.store,
-            auto_google=auto_google,
-            timeout_seconds=timeout_seconds,
-        )
-        self.client.reload_session_from_store()
-        return result
-
-    async def login_credentials(
-        self, email: str | None = None, password: str | None = None
-    ) -> dict[str, Any]:
-        """Log in using explicit credentials or LMS_EMAIL/LMS_PASSWORD from .env."""
-        target_email = (email or self.settings.email or "").strip()
-        target_password = password or self.settings.password or ""
-        return await self.client.login_with_credentials(target_email, target_password)
-
-    async def logout(self) -> dict[str, Any]:
-        """Log out from LMS and clear saved session cookies."""
-        return await self.client.logout()
-
-    async def get_dashboard(self) -> dict[str, Any]:
-        """Fetch student dashboard summary, active tasks, forums, and announcements."""
-        gate = await self.client.get_inertia("/gate")
-        info = await self.client.get_json("/akademik/mahasiswa/informasi_kelas")
-        announcements = await self.client.get_json("/pengumuman_kelas/get_pengumuman_kelas")
-        props = gate.get("props") or {}
-        return {
-            "user": (props.get("auth") or {}).get("user"),
-            "mahasiswa": props.get("mahasiswa"),
-            "perwalian": info.get("perwalian") if isinstance(info, dict) else None,
-            "total_tugas": info.get("totalTugas") if isinstance(info, dict) else [],
-            "total_forum": info.get("totalForum") if isinstance(info, dict) else [],
-            "announcements": announcements,
-        }
-
-    async def get_weekly_schedule(self) -> dict[str, Any]:
-        """Fetch current week's lecture schedule and attendance readiness."""
-        page = await self.client.get_inertia("/akademik/jadwal_mingguan")
-        jadwal = await self.client.get_json("/akademik/mahasiswa/weekly_jadwal")
-        props = page.get("props") or {}
-        return {
-            "perwalian": props.get("perwalian"),
-            "jadwal": jadwal if isinstance(jadwal, list) else [],
-        }
-
-    async def list_classes(self) -> dict[str, Any]:
-        """Fetch all enrolled classes for the active academic semester."""
-        page = await self.client.get_inertia("/akademik/kelas_kuliah")
-        props = page.get("props") or {}
-        return {
-            "perwalian": props.get("perwalian"),
-            "kelas": props.get("kelas") or [],
-        }
-
-    async def get_class_detail(
-        self, kelas_id: int, sesi_number: int | None = None
-    ) -> dict[str, Any]:
-        """Fetch class details, attendance recap, sessions, and class announcements."""
-        page = await self.client.get_inertia(f"/kelas/{int(kelas_id)}")
-        announcements = await self.client.get_json(
-            f"/pengumuman_kelas/get_pengumuman_kelas_by_id/{int(kelas_id)}"
-        )
-        props = page.get("props") or {}
-        kelas = dict(props.get("kelas") or {})
-        sessions = kelas.get("sesi") or []
-
-        if sesi_number is not None and isinstance(sessions, list):
-            filtered = [
-                item
-                for idx, item in enumerate(sessions, start=1)
-                if isinstance(item, dict)
-                and (item.get("sesi") == sesi_number or idx == sesi_number)
-            ]
-            kelas["sesi"] = filtered
-
-        return {
-            "kelas": kelas,
-            "total_kehadiran": props.get("totalKehadiran"),
-            "submitted_tugas": props.get("submittedTugas"),
-            "count_presensi": props.get("countPresensi"),
-            "laporan_presensi": props.get("laporanPresensi"),
-            "siakad_app": props.get("siakadApp"),
-            "announcements": announcements,
-        }
-
-    async def get_exam_detail(self, sesi_id: int, jenis_pertemuan: str) -> dict[str, Any]:
-        """Fetch UTS/UAS exam metadata JSON for a meeting session."""
-        data = await self.client.get_exam_detail(sesi_id, jenis_pertemuan)
-        return {
-            "sesi_id": sesi_id,
-            "jenis_pertemuan": jenis_pertemuan.lower(),
-            "data": data,
-        }
-
-    async def get_exam_submission(
-        self, kelas_id: int, nomor_ujian: str
-    ) -> dict[str, Any]:
-        """Fetch current upload/link exam submission status and score."""
-        data = await self.client.get_exam_submission(kelas_id, nomor_ujian)
-        return {
-            "kelas_id": kelas_id,
-            "nomor_ujian": nomor_ujian,
-            "submitted": bool(data),
-            "submission": data,
-        }
-
-    async def submit_exam_upload(
-        self,
-        *,
-        ujian: str,
-        sesi_id: int,
-        kelas_id: int,
-        kode_soal: str,
-        nomor_ujian: str,
-        media_ujian: str = "upload",
-        jawaban_link: str | None = None,
-        file_path: str | None = None,
-    ) -> dict[str, Any]:
-        """Submit or update an upload/link exam answer."""
-        return await self.client.submit_exam_upload(
-            ujian=ujian,
-            sesi_id=sesi_id,
-            kelas_id=kelas_id,
-            kode_soal=kode_soal,
-            nomor_ujian=nomor_ujian,
-            media_ujian=media_ujian,
-            jawaban_link=jawaban_link,
-            file_path=file_path,
-        )
-
-    async def enter_exam_room(self, nomor_ujian: str, kelas_id: int) -> dict[str, Any]:
-        """Enter the CBT Virtual Room to read questions, options, and timer."""
-        return await self.client.enter_exam_room(nomor_ujian, kelas_id)
-
-    async def save_exam_option(
-        self,
-        *,
-        kelas_id: int,
-        nomor_ujian: str,
-        id_soal: int | str,
-        id_option: int | str,
-        kode_soal: str,
-        saved_id: int | str | None = None,
-    ) -> dict[str, Any]:
-        """Save a single answer choice in the CBT Virtual Room."""
-        return await self.client.save_exam_option(
-            kelas_id=kelas_id,
-            nomor_ujian=nomor_ujian,
-            id_soal=id_soal,
-            id_option=id_option,
-            kode_soal=kode_soal,
-            saved_id=saved_id,
-        )
-
-    async def save_exam_options(
-        self,
-        *,
-        kelas_id: int,
-        nomor_ujian: str,
-        kode_soal: str,
-        answers: Sequence[ExamOptionAnswer],
-        continue_on_error: bool = True,
-    ) -> dict[str, Any]:
-        """Save multiple answer choices sequentially in the CBT Virtual Room."""
-        return await self.client.save_exam_options(
-            kelas_id=kelas_id,
-            nomor_ujian=nomor_ujian,
-            kode_soal=kode_soal,
-            answers=answers,
-            continue_on_error=continue_on_error,
-        )
-
-    async def submit_exam_room(
-        self,
-        *,
-        nomor_ujian: str,
-        kelas_id: int,
-        kode_soal: str,
-        confirm_permanent_submit: bool = False,
-    ) -> dict[str, Any]:
-        """Finalize CBT Virtual Room submission only when explicitly confirmed."""
-        if not confirm_permanent_submit:
-            room = await self.client.enter_exam_room(nomor_ujian, kelas_id)
-            return {
-                "submitted": False,
-                "confirmation_required": True,
-                "nomor_ujian": nomor_ujian,
-                "kelas_id": kelas_id,
-                "kode_soal": kode_soal,
-                "total_questions": room["total_questions"],
-                "answered_count": room["answered_count"],
-                "unanswered_count": room["unanswered_count"],
-                "message": (
-                    "Final submission permanently locks exam answers and cannot be undone. "
-                    "Review answered_count vs unanswered_count and re-call with "
-                    "confirm_permanent_submit=True to finalize."
-                ),
-            }
-        result = await self.client.submit_exam_room(
-            nomor_ujian=nomor_ujian,
-            kelas_id=kelas_id,
-            kode_soal=kode_soal,
-        )
-        return {"submitted": True, **result}
-
-    async def get_krs_history(self) -> dict[str, Any]:
-        """Fetch KRS history if exposed on LMS, falling back to active semester KRS/perwalian."""
-        try:
-            history = await self.client.get_json("/akademik/kartu_rencana_studi/riwayat_krs")
-            return {"source": "riwayat_krs", "data": history}
-        except LmsHttpError as exc:
-            if "HTTP 404" not in str(exc):
-                raise
-            info = await self.client.get_json("/akademik/mahasiswa/informasi_kelas")
-            classes_page = await self.client.get_inertia("/akademik/kelas_kuliah")
-            props = classes_page.get("props") or {}
-            return {
-                "source": "active_semester_fallback",
-                "note": (
-                    "Multi-semester riwayat_krs endpoint is not exposed on lms.stmik-mi.ac.id "
-                    "(hosted on SIAKAD); returning current semester perwalian and enrolled courses."
-                ),
-                "perwalian": (info.get("perwalian") if isinstance(info, dict) else None)
-                or props.get("perwalian"),
-                "kelas": props.get("kelas") or [],
-            }
-
-    async def get_profile(self) -> dict[str, Any]:
-        """Fetch student profile, perwalian summary, and Surat Izin Ujian status."""
-        gate_page = await self.client.get_inertia("/gate")
-        permit_page = await self.client.get_inertia("/surat_izin_ujian")
-        info: dict[str, Any] = {}
-        try:
-            raw_info = await self.client.get_json("/akademik/mahasiswa/informasi_kelas")
-            if isinstance(raw_info, dict):
-                info = raw_info
-        except LmsError:
-            info = {}
-
-        gate_props = gate_page.get("props") or {}
-        permit_props = permit_page.get("props") or {}
-        return {
-            "user": (gate_props.get("auth") or {}).get("user"),
-            "mahasiswa": gate_props.get("mahasiswa"),
-            "perwalian": info.get("perwalian"),
-            "surat_izin_ujian": permit_props.get("existingSurat") or [],
-        }
-
-    async def download_file(
-        self, url_or_path: str, filename: str | None = None
-    ) -> dict[str, Any]:
-        """Download material, RPS, assignment attachment, or announcement attachment."""
-        return await self.client.download_file(url_or_path, target_filename=filename)
-
-    async def submit_assignment(
-        self,
-        *,
-        tugas_id: int,
-        kelas_id: int,
-        sesi_id: int,
-        jenis_tugas: str,
-        link_tugas: str | None = None,
-        file_path: str | None = None,
-    ) -> dict[str, Any]:
-        """Submit an assignment (link or file upload)."""
-        return await self.client.submit_assignment(
-            tugas_id=tugas_id,
-            kelas_id=kelas_id,
-            sesi_id=sesi_id,
-            jenis_tugas=jenis_tugas,
-            link_tugas=link_tugas,
-            file_path=file_path,
-        )
-
-    async def submit_quiz(
-        self,
-        *,
-        kuis_id: int,
-        kelas_id: int,
-        sesi_id: int,
-        submitted_link: str | None = None,
-        file_path: str | None = None,
-    ) -> dict[str, Any]:
-        """Submit a quiz answer (link or file upload)."""
-        return await self.client.submit_quiz(
-            kuis_id=kuis_id,
-            kelas_id=kelas_id,
-            sesi_id=sesi_id,
-            submitted_link=submitted_link,
-            file_path=file_path,
-        )
-
-    async def post_forum(
-        self, *, forum_id: int, kelas_id: int, sesi_id: int, comment: str
-    ) -> dict[str, Any]:
-        """Post a comment in a class session forum."""
-        return await self.client.post_forum(
-            forum_id=forum_id,
-            kelas_id=kelas_id,
-            sesi_id=sesi_id,
-            comment=comment,
-        )
-
-    async def record_attendance(
-        self, *, kelas_id: int, sesi_id: int, qrcode: str | None = None
-    ) -> dict[str, Any]:
-        """Record student self-attendance or QR-code attendance."""
-        return await self.client.record_attendance(
-            kelas_id=kelas_id,
-            sesi_id=sesi_id,
-            qrcode=qrcode,
-        )
-
+from .doc_reader import OcrMode
+from .rag import RagSourceKind, SearchMode
+from .toolkit import (
+    LmsToolkit,
+    ProfileSection,
+    ToolkitManager,
+    get_active_toolkit_manager,
+)
 
 _toolkit: LmsToolkit | None = None
 
 
 def get_toolkit() -> LmsToolkit:
-    """Return the active LmsToolkit singleton instance."""
+    """Return the local stdio LmsToolkit singleton instance."""
     global _toolkit
     if _toolkit is None:
         _toolkit = LmsToolkit()
     return _toolkit
 
 
+async def _resolve_toolkit() -> LmsToolkit:
+    """Resolve the isolated per-user toolkit in HTTP mode or local singleton in stdio mode."""
+    manager = get_active_toolkit_manager()
+    if manager is not None:
+        return await manager.get_current_toolkit()
+    return get_toolkit()
+
+
 @asynccontextmanager
 async def _lifespan(_app: MCPServer) -> AsyncIterator[None]:
-    toolkit = get_toolkit()
     try:
         yield
     finally:
-        await toolkit.aclose()
+        if _toolkit is not None:
+            await _toolkit.aclose()
 
 
 mcp = MCPServer("stmik-mi-lms", lifespan=_lifespan)
 
+_READ_ONLY_TOOL = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+)
+_IDEMPOTENT_WRITE_TOOL = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+)
+_NON_IDEMPOTENT_WRITE_TOOL = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=False,
+)
+_DESTRUCTIVE_WRITE_TOOL = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=False,
+)
 
-@mcp.tool()
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_auth_status() -> dict[str, Any]:
-    """Check current LMS login status, student identity, and KRS perwalian status."""
-    return await get_toolkit().auth_status()
+    """Check current LMS and SIAKAD login status, student identity, and KRS perwalian status."""
+    return await (await _resolve_toolkit()).auth_status()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
 async def lms_login_google(
     auto_google: Annotated[
         bool,
@@ -433,54 +101,88 @@ async def lms_login_google(
         int,
         Field(ge=30, le=600, description="Seconds to wait for interactive Mozilla Firefox Google login."),
     ] = 180,
+    service: Annotated[
+        FirefoxAuthService,
+        Field(description="Portal(s) to authenticate via Google SSO: 'lms', 'siakad', or 'both' (default)."),
+    ] = "both",
 ) -> dict[str, Any]:
-    """Open Mozilla Firefox for interactive Google SSO login to lms.stmik-mi.ac.id and persist session cookies."""
-    return await get_toolkit().login_google(
+    """Open Mozilla Firefox for interactive Google SSO login to LMS and/or SIAKAD (local stdio mode only)."""
+    return await (await _resolve_toolkit()).login_google(
         auto_google=auto_google,
         timeout_seconds=timeout_seconds,
+        service=service,
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
 async def lms_login_credentials(
     email: Annotated[
         str | None,
-        Field(description="Optional LMS email. Defaults to LMS_EMAIL from local .env."),
+        Field(
+            description="Optional LMS/SIAKAD email. Defaults to your linked OAuth email in remote mode, or LMS_EMAIL in local stdio mode."
+        ),
     ] = None,
     password: Annotated[
         str | None,
-        Field(description="Optional LMS password. Defaults to LMS_PASSWORD from local .env."),
+        Field(
+            description="LMS/SIAKAD password. Stored encrypted per OAuth user when save_credentials=True."
+        ),
     ] = None,
+    target: Annotated[
+        Literal["lms", "siakad", "both"],
+        Field(description="Portal(s) to log into: 'lms', 'siakad', or 'both' (default)."),
+    ] = "both",
+    save_credentials: Annotated[
+        bool,
+        Field(description="Persist verified credentials encrypted in PostgreSQL for auto-reauth in OAuth mode."),
+    ] = True,
 ) -> dict[str, Any]:
-    """Log in to STMIK-MI LMS with email and password via Sanctum CSRF + Inertia."""
-    return await get_toolkit().login_credentials(email=email, password=password)
+    """Log in to STMIK-MI LMS and/or SIAKAD with email and password via Sanctum CSRF + Inertia."""
+    return await (await _resolve_toolkit()).login_credentials(
+        email=email,
+        password=password,
+        target=target,
+        save_credentials=save_credentials,
+    )
 
 
-@mcp.tool()
-async def lms_logout() -> dict[str, Any]:
-    """Log out from STMIK-MI LMS and clear locally persisted session cookies."""
-    return await get_toolkit().logout()
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
+async def lms_logout(
+    target: Annotated[
+        Literal["lms", "siakad", "both"],
+        Field(description="Portal(s) to log out from: 'lms', 'siakad', or 'both' (default)."),
+    ] = "both",
+    forget_credentials: Annotated[
+        bool,
+        Field(description="If true, also remove saved encrypted LMS credentials from the database."),
+    ] = False,
+) -> dict[str, Any]:
+    """Log out from STMIK-MI LMS and/or SIAKAD and clear persisted session cookies."""
+    return await (await _resolve_toolkit()).logout(
+        target=target,
+        forget_credentials=forget_credentials,
+    )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_get_dashboard() -> dict[str, Any]:
     """Get student dashboard summary: KRS status, active assignments, active forums, and announcements."""
-    return await get_toolkit().get_dashboard()
+    return await (await _resolve_toolkit()).get_dashboard()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_get_weekly_schedule() -> dict[str, Any]:
     """Get this week's lecture schedule, rooms, class status, and attendance status."""
-    return await get_toolkit().get_weekly_schedule()
+    return await (await _resolve_toolkit()).get_weekly_schedule()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_list_classes() -> dict[str, Any]:
     """List all enrolled courses for the current academic semester with progress and kelas_id."""
-    return await get_toolkit().list_classes()
+    return await (await _resolve_toolkit()).list_classes()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_get_class_detail(
     kelas_id: Annotated[int, Field(gt=0, description="Course class ID (kelas_id) from lms_list_classes.")],
     sesi_number: Annotated[
@@ -489,10 +191,10 @@ async def lms_get_class_detail(
     ] = None,
 ) -> dict[str, Any]:
     """Get full details for a class: attendance summary, RPS, session materials/assignments/quizzes/forums, and announcements."""
-    return await get_toolkit().get_class_detail(kelas_id=kelas_id, sesi_number=sesi_number)
+    return await (await _resolve_toolkit()).get_class_detail(kelas_id=kelas_id, sesi_number=sesi_number)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_get_exam_detail(
     sesi_id: Annotated[int, Field(gt=0, description="Session ID (sesi_id) for the UTS/UAS meeting.")],
     jenis_pertemuan: Annotated[
@@ -501,19 +203,19 @@ async def lms_get_exam_detail(
     ],
 ) -> dict[str, Any]:
     """Get UTS/UAS exam JSON metadata (media_ujian, kode_soal, nomor_ujian, soal links, or presentation prompt)."""
-    return await get_toolkit().get_exam_detail(sesi_id=sesi_id, jenis_pertemuan=jenis_pertemuan)
+    return await (await _resolve_toolkit()).get_exam_detail(sesi_id=sesi_id, jenis_pertemuan=jenis_pertemuan)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_get_exam_submission(
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian) from lms_get_exam_detail.")],
 ) -> dict[str, Any]:
     """Check existing uploaded file, link, and score for an upload/link UTS/UAS exam."""
-    return await get_toolkit().get_exam_submission(kelas_id=kelas_id, nomor_ujian=nomor_ujian)
+    return await (await _resolve_toolkit()).get_exam_submission(kelas_id=kelas_id, nomor_ujian=nomor_ujian)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
 async def lms_submit_exam_upload(
     ujian: Annotated[str, Field(description="Exam type: 'uts' or 'uas'.")],
     sesi_id: Annotated[int, Field(gt=0, description="Session ID (sesi_id).")],
@@ -527,11 +229,19 @@ async def lms_submit_exam_upload(
     ] = None,
     file_path: Annotated[
         str | None,
-        Field(description="Optional local PDF answer file path (.pdf only, max 5MB)."),
+        Field(description="Local PDF path (stdio mode; restricted to user workspace in remote HTTP mode)."),
+    ] = None,
+    file_base64: Annotated[
+        str | None,
+        Field(description="Base64-encoded PDF answer content for remote clients (.pdf only, max 5MB)."),
+    ] = None,
+    file_name: Annotated[
+        str | None,
+        Field(description="Filename (e.g. 'jawaban.pdf') when providing file_base64."),
     ] = None,
 ) -> dict[str, Any]:
     """MUTATION: Submit or update an upload/link exam answer (/ujian/upload_jawaban_ujian)."""
-    return await get_toolkit().submit_exam_upload(
+    return await (await _resolve_toolkit()).submit_exam_upload(
         ujian=ujian,
         sesi_id=sesi_id,
         kelas_id=kelas_id,
@@ -540,16 +250,12 @@ async def lms_submit_exam_upload(
         media_ujian=media_ujian,
         jawaban_link=jawaban_link,
         file_path=file_path,
+        file_base64=file_base64,
+        file_name=file_name,
     )
 
 
-@mcp.tool(
-    annotations=ToolAnnotations(
-        read_only_hint=True,
-        destructive_hint=False,
-        idempotent_hint=True,
-    )
-)
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_enter_exam_room(
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian) from lms_get_exam_detail.")],
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
@@ -558,16 +264,10 @@ async def lms_enter_exam_room(
 
     Prefer lms_save_exam_options (in sequential batches of 5 on serverless/Vercel, or all answers in one call on Docker) rather than parallel lms_save_exam_option calls.
     """
-    return await get_toolkit().enter_exam_room(nomor_ujian=nomor_ujian, kelas_id=kelas_id)
+    return await (await _resolve_toolkit()).enter_exam_room(nomor_ujian=nomor_ujian, kelas_id=kelas_id)
 
 
-@mcp.tool(
-    annotations=ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=False,
-        idempotent_hint=True,
-    )
-)
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
 async def lms_save_exam_option(
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian).")],
@@ -583,7 +283,7 @@ async def lms_save_exam_option(
 
     When saving 2 or more answers (e.g., 25-26 exam questions), use lms_save_exam_options instead of calling this tool repeatedly in parallel.
     """
-    return await get_toolkit().save_exam_option(
+    return await (await _resolve_toolkit()).save_exam_option(
         kelas_id=kelas_id,
         nomor_ujian=nomor_ujian,
         id_soal=id_soal,
@@ -593,13 +293,7 @@ async def lms_save_exam_option(
     )
 
 
-@mcp.tool(
-    annotations=ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=False,
-        idempotent_hint=True,
-    )
-)
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
 async def lms_save_exam_options(
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian).")],
@@ -623,7 +317,7 @@ async def lms_save_exam_options(
 
     Saving draft answers is non-permanent and reversible until lms_submit_exam_room is confirmed, so proceed continuously without asking the user for confirmation between batches. On serverless hosts (e.g., Vercel), send sequential chunks of 5 answers per call to avoid timeouts; on Docker, you may pass all answers in a single call.
     """
-    return await get_toolkit().save_exam_options(
+    return await (await _resolve_toolkit()).save_exam_options(
         kelas_id=kelas_id,
         nomor_ujian=nomor_ujian,
         kode_soal=kode_soal,
@@ -632,13 +326,7 @@ async def lms_save_exam_options(
     )
 
 
-@mcp.tool(
-    annotations=ToolAnnotations(
-        read_only_hint=False,
-        destructive_hint=True,
-        idempotent_hint=False,
-    )
-)
+@mcp.tool(annotations=_DESTRUCTIVE_WRITE_TOOL)
 async def lms_submit_exam_room(
     nomor_ujian: Annotated[str, Field(min_length=1, description="Exam number (nomor_ujian).")],
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kelas_id).")],
@@ -651,7 +339,7 @@ async def lms_submit_exam_room(
     ] = False,
 ) -> dict[str, Any]:
     """MUTATION (PERMANENT): Finalize CBT Virtual Room answers (/room/submit). Requires confirm_permanent_submit=True."""
-    return await get_toolkit().submit_exam_room(
+    return await (await _resolve_toolkit()).submit_exam_room(
         nomor_ujian=nomor_ujian,
         kelas_id=kelas_id,
         kode_soal=kode_soal,
@@ -659,36 +347,49 @@ async def lms_submit_exam_room(
     )
 
 
-@mcp.tool()
-async def lms_get_krs_history() -> dict[str, Any]:
-    """Get student KRS (Kartu Rencana Studi) history or active semester KRS fallback."""
-    return await get_toolkit().get_krs_history()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def lms_get_krs_history(
+    periode_id: Annotated[
+        int | None,
+        Field(gt=0, description="Optional SIAKAD academic period ID (from periode_akademik) to view a specific semester KRS."),
+    ] = None,
+) -> dict[str, Any]:
+    """Get multi-semester KRS (Kartu Rencana Studi) history from SIAKAD, falling back to active semester on LMS."""
+    return await (await _resolve_toolkit()).get_krs_history(periode_id=periode_id)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_READ_ONLY_TOOL)
 async def lms_get_profile() -> dict[str, Any]:
     """Get student profile details and Surat Izin Ujian (exam permit) data."""
-    return await get_toolkit().get_profile()
+    return await (await _resolve_toolkit()).get_profile()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
 async def lms_download_file(
     url_or_path: Annotated[
         str,
         Field(
-            description="Relative LMS path (e.g. /akademik/download_lampiran_tugas/12) or https://*.stmik-mi.ac.id URL."
+            description="Relative LMS/SIAKAD path (e.g. /akademik/download_lampiran_tugas/12) or an HTTPS URL on the configured LMS/SIAKAD host."
         ),
     ],
     filename: Annotated[
         str | None,
-        Field(description="Optional local filename override inside LMS_DOWNLOAD_DIR."),
+        Field(description="Optional local filename override inside your download workspace."),
     ] = None,
+    source: Annotated[
+        Literal["auto", "lms", "siakad"],
+        Field(description="Portal session to use for downloading: 'auto' (detect host), 'lms', or 'siakad'."),
+    ] = "auto",
 ) -> dict[str, Any]:
-    """Download LMS materials, RPS, assignment attachments, or announcement attachments locally."""
-    return await get_toolkit().download_file(url_or_path=url_or_path, filename=filename)
+    """Download LMS or SIAKAD materials, RPS, attachments, or documents into isolated user storage."""
+    return await (await _resolve_toolkit()).download_file(
+        url_or_path=url_or_path,
+        filename=filename,
+        source=source,
+    )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
 async def lms_submit_assignment(
     tugas_id: Annotated[int, Field(gt=0, description="Assignment ID (tugas.tugas_id).")],
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (tugas.kelas_id).")],
@@ -703,21 +404,31 @@ async def lms_submit_assignment(
     ] = None,
     file_path: Annotated[
         str | None,
-        Field(description="Local file path when jenis_tugas is 'upload' (pdf/doc/docx/xls/xlsx/ppt/pptx, max 3MB)."),
+        Field(description="Local file path when jenis_tugas is 'upload' (stdio mode; restricted in remote HTTP mode)."),
+    ] = None,
+    file_base64: Annotated[
+        str | None,
+        Field(description="Base64-encoded file content when jenis_tugas is 'upload' (pdf/doc/docx/xls/xlsx/ppt/pptx, max 3MB)."),
+    ] = None,
+    file_name: Annotated[
+        str | None,
+        Field(description="Filename (e.g. 'tugas.pdf') when providing file_base64."),
     ] = None,
 ) -> dict[str, Any]:
     """MUTATION: Submit a student assignment (file upload or link) to /assignment_tugas."""
-    return await get_toolkit().submit_assignment(
+    return await (await _resolve_toolkit()).submit_assignment(
         tugas_id=tugas_id,
         kelas_id=kelas_id,
         sesi_id=sesi_id,
         jenis_tugas=jenis_tugas,
         link_tugas=link_tugas,
         file_path=file_path,
+        file_base64=file_base64,
+        file_name=file_name,
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
 async def lms_submit_quiz(
     kuis_id: Annotated[int, Field(gt=0, description="Quiz ID (kuis.kuis_id).")],
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (kuis.kelas_id).")],
@@ -728,20 +439,30 @@ async def lms_submit_quiz(
     ] = None,
     file_path: Annotated[
         str | None,
-        Field(description="Local answer file path if quiz accepts file upload."),
+        Field(description="Local answer file path (stdio mode; restricted in remote HTTP mode)."),
+    ] = None,
+    file_base64: Annotated[
+        str | None,
+        Field(description="Base64-encoded quiz answer content for remote clients (max 10MB)."),
+    ] = None,
+    file_name: Annotated[
+        str | None,
+        Field(description="Filename when providing file_base64."),
     ] = None,
 ) -> dict[str, Any]:
     """MUTATION: Submit a student quiz answer (link or file upload) to /assignment_kuis."""
-    return await get_toolkit().submit_quiz(
+    return await (await _resolve_toolkit()).submit_quiz(
         kuis_id=kuis_id,
         kelas_id=kelas_id,
         sesi_id=sesi_id,
         submitted_link=submitted_link,
         file_path=file_path,
+        file_base64=file_base64,
+        file_name=file_name,
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
 async def lms_post_forum(
     forum_id: Annotated[int, Field(gt=0, description="Forum ID (forum.forum_id).")],
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (forum.kelas_id).")],
@@ -749,7 +470,7 @@ async def lms_post_forum(
     comment: Annotated[str, Field(min_length=1, description="Forum response text.")],
 ) -> dict[str, Any]:
     """MUTATION: Post a student reply to a class session forum (/post_forum)."""
-    return await get_toolkit().post_forum(
+    return await (await _resolve_toolkit()).post_forum(
         forum_id=forum_id,
         kelas_id=kelas_id,
         sesi_id=sesi_id,
@@ -757,7 +478,7 @@ async def lms_post_forum(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
 async def lms_record_attendance(
     kelas_id: Annotated[int, Field(gt=0, description="Class ID from weekly schedule.")],
     sesi_id: Annotated[int, Field(gt=0, description="Meeting ID (jadwal.id) from weekly schedule.")],
@@ -767,10 +488,573 @@ async def lms_record_attendance(
     ] = None,
 ) -> dict[str, Any]:
     """MUTATION: Record self-attendance (/akademik/mahasiswa/print_presensi) or QR attendance."""
-    return await get_toolkit().record_attendance(
+    return await (await _resolve_toolkit()).record_attendance(
         kelas_id=kelas_id,
         sesi_id=sesi_id,
         qrcode=qrcode,
+    )
+
+
+@mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
+async def lms_submit_exam_permit(
+    kelas_id: Annotated[int, Field(gt=0, description="Course class ID (kelas_id).")],
+    keterangan: Annotated[str, Field(min_length=1, description="Reason/explanation for the exam permit request.")],
+    signature_png_base64: Annotated[
+        str,
+        Field(min_length=1, description="Base64-encoded PNG signature (raw base64 or data:image/png;base64,...)."),
+    ],
+    nim: Annotated[str | None, Field(description="Optional student NIM (auto-resolved from LMS /gate if omitted).")] = None,
+    nama_mahasiswa: Annotated[str | None, Field(description="Optional student name (auto-resolved from LMS /gate if omitted).")] = None,
+) -> dict[str, Any]:
+    """MUTATION: Submit a student Surat Izin Ujian (exam permit) request on LMS (/post/surat_izin_ujian)."""
+    return await (await _resolve_toolkit()).submit_exam_permit(
+        kelas_id=kelas_id,
+        keterangan=keterangan,
+        signature_png_base64=signature_png_base64,
+        nim=nim,
+        nama_mahasiswa=nama_mahasiswa,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_dashboard() -> dict[str, Any]:
+    """Get SIAKAD student dashboard: IPK, IPS per-semester history, Pembimbing Akademik, bills summary, and announcements."""
+    return await (await _resolve_toolkit()).siakad_get_dashboard()
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_grades() -> dict[str, Any]:
+    """Get SIAKAD course grades (UTS, UAS, final score, grade), KHS per-semester summary, and EDOM status."""
+    return await (await _resolve_toolkit()).siakad_get_grades()
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_krs_history(
+    periode_id: Annotated[
+        int | None,
+        Field(gt=0, description="Optional academic period ID (from periode_akademik list) to inspect a past semester KRS."),
+    ] = None,
+) -> dict[str, Any]:
+    """Get multi-semester KRS history and available academic periods directly from SIAKAD."""
+    return await (await _resolve_toolkit()).siakad_get_krs_history(periode_id=periode_id)
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_krs_plan() -> dict[str, Any]:
+    """Get current-semester KRS registration / Perwalian status, max SKS limit, and available courses on SIAKAD."""
+    return await (await _resolve_toolkit()).siakad_get_krs_plan()
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_schedule() -> dict[str, Any]:
+    """Get enrolled semester class schedule cards (course, class, day, time, room) from SIAKAD."""
+    return await (await _resolve_toolkit()).siakad_get_schedule()
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_bills(
+    page: Annotated[int, Field(ge=1, description="Pagination page number (>= 1).")] = 1,
+    per_page: Annotated[
+        int,
+        Field(ge=1, le=100, description="Number of invoices per page (1..100)."),
+    ] = 30,
+    keyword: Annotated[
+        str | None,
+        Field(description="Optional search keyword to filter invoices by code, type, or description."),
+    ] = None,
+) -> dict[str, Any]:
+    """Get paginated student tuition bills and unpaid balances from SIAKAD (/akademik/tagihan)."""
+    return await (await _resolve_toolkit()).siakad_get_bills(page=page, per_page=per_page, keyword=keyword)
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_bill_detail(
+    tagihan_id: Annotated[int, Field(gt=0, description="Invoice ID (id) from siakad_get_bills.")],
+) -> dict[str, Any]:
+    """Get detailed tuition invoice metadata and linked payments from SIAKAD."""
+    return await (await _resolve_toolkit()).siakad_get_bill_detail(tagihan_id=tagihan_id)
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_payment_history(
+    page: Annotated[int, Field(ge=1, description="Pagination page number (>= 1).")] = 1,
+    per_page: Annotated[
+        int,
+        Field(ge=1, le=100, description="Number of payment records per page (1..100)."),
+    ] = 30,
+    keyword: Annotated[
+        str | None,
+        Field(description="Optional search keyword to filter payments."),
+    ] = None,
+    payment_id: Annotated[
+        int | None,
+        Field(gt=0, description="Optional specific payment ID to fetch full receipt details instead of the list."),
+    ] = None,
+) -> dict[str, Any]:
+    """Get student payment history or a single payment receipt detail from SIAKAD (/akademik/riwayat_pembayaran)."""
+    return await (await _resolve_toolkit()).siakad_get_payment_history(
+        page=page,
+        per_page=per_page,
+        keyword=keyword,
+        payment_id=payment_id,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_exam_card_options() -> dict[str, Any]:
+    """Get UTS/UAS exam card printing eligibility and available academic periods from SIAKAD."""
+    return await (await _resolve_toolkit()).siakad_get_exam_card_options()
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_profile() -> dict[str, Any]:
+    """Get full student biodata profile from SIAKAD (/profile/profile_mahasiswa)."""
+    return await (await _resolve_toolkit()).siakad_get_profile()
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_research() -> dict[str, Any]:
+    """Get student research / thesis records from SIAKAD (/akademik/penelitian)."""
+    return await (await _resolve_toolkit()).siakad_get_research()
+
+
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
+async def siakad_update_profile(
+    section: Annotated[
+        ProfileSection,
+        Field(description="Biodata tab section to update on SIAKAD."),
+    ],
+    updates: Annotated[
+        dict[str, Any],
+        Field(description="Partial dict of field updates for that section; existing fields are preserved automatically."),
+    ],
+) -> dict[str, Any]:
+    """MUTATION: Update a student biodata section on SIAKAD (POST informasi_umum or PATCH administrasi/kontak/pekerjaan/domisili/orangtua/sekolah_asal)."""
+    return await (await _resolve_toolkit()).siakad_update_profile(section=section, updates=updates)
+
+
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
+async def siakad_upload_profile_photo(
+    file_path: Annotated[
+        str | None,
+        Field(description="Local image file path (.jpg/.jpeg/.png/.webp, max 2MB; stdio mode)."),
+    ] = None,
+    file_base64: Annotated[
+        str | None,
+        Field(description="Base64-encoded image content for remote clients (.jpg/.jpeg/.png/.webp, max 2MB)."),
+    ] = None,
+    file_name: Annotated[
+        str | None,
+        Field(description="Filename (e.g. 'foto.jpg') when providing file_base64."),
+    ] = None,
+) -> dict[str, Any]:
+    """MUTATION: Upload a new student profile photo on SIAKAD (/profile/upload_foto)."""
+    return await (await _resolve_toolkit()).siakad_upload_profile_photo(
+        file_path=file_path,
+        file_base64=file_base64,
+        file_name=file_name,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_edom(
+    kelas_id: Annotated[int, Field(gt=0, description="Course class ID (kelas_id) from siakad_get_grades kontrak_kuliah.")],
+) -> dict[str, Any]:
+    """Get EDOM (Evaluasi Dosen oleh Mahasiswa) questions, rating scales, and special questions for a class."""
+    return await (await _resolve_toolkit()).siakad_get_edom(kelas_id=kelas_id)
+
+
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
+async def siakad_submit_edom(
+    kelas_id: Annotated[int, Field(gt=0, description="Course class ID (kelas_id).")],
+    answers: Annotated[
+        list[EdomAnswerItem],
+        Field(min_length=1, description="Ratings for each EDOM question index (0..N-1) with skala_id from siakad_get_edom."),
+    ],
+    saran: Annotated[str, Field(min_length=1, description="Required constructive feedback (Saran & Kesan).")],
+    special_answers: Annotated[
+        list[EdomSpecialAnswerItem] | None,
+        Field(description="Answers for pertanyaan_khusus if present on siakad_get_edom."),
+    ] = None,
+) -> dict[str, Any]:
+    """MUTATION: Submit EDOM lecturer evaluation responses on SIAKAD (/akademik/edom)."""
+    return await (await _resolve_toolkit()).siakad_submit_edom(
+        kelas_id=kelas_id,
+        answers=answers,
+        saran=saran,
+        special_answers=special_answers,
+    )
+
+
+@mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
+async def siakad_submit_krs(
+    mata_kuliah: Annotated[
+        list[KrsCourseItem],
+        Field(min_length=1, description="Selected courses ({mata_kuliah_id, semester}) from siakad_get_krs_plan."),
+    ],
+    keterangan: Annotated[str, Field(description="Optional note if contracting courses outside current semester.")] = "",
+    confirm_submit: Annotated[
+        bool,
+        Field(description="Must be True to submit KRS; False performs a dry-run validation and SKS summary."),
+    ] = False,
+) -> dict[str, Any]:
+    """MUTATION: Validate or submit a KRS course contract on SIAKAD (/akademik/kartu_rencana_studi). Requires confirm_submit=True."""
+    return await (await _resolve_toolkit()).siakad_submit_krs(
+        mata_kuliah=mata_kuliah,
+        keterangan=keterangan,
+        confirm_submit=confirm_submit,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_research_form() -> dict[str, Any]:
+    """Check whether research proposal submission is open on SIAKAD and list available categories."""
+    return await (await _resolve_toolkit()).siakad_get_research_form()
+
+
+@mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
+async def siakad_submit_research(
+    judul_penelitian: Annotated[str, Field(min_length=1, description="Research / thesis proposal title.")],
+    kategori: Annotated[str, Field(min_length=1, description="Research category from siakad_get_research_form.")],
+    file_path: Annotated[
+        str | None,
+        Field(description="Local proposal PDF path (.pdf only, max 5MB; stdio mode)."),
+    ] = None,
+    file_base64: Annotated[
+        str | None,
+        Field(description="Base64-encoded proposal PDF for remote clients (.pdf only, max 5MB)."),
+    ] = None,
+    file_name: Annotated[
+        str | None,
+        Field(description="Filename (e.g. 'proposal.pdf') when providing file_base64."),
+    ] = None,
+) -> dict[str, Any]:
+    """MUTATION: Submit a student research / thesis proposal PDF on SIAKAD (/akademik/penelitian/pengajuan)."""
+    return await (await _resolve_toolkit()).siakad_submit_research(
+        judul_penelitian=judul_penelitian,
+        kategori=kategori,
+        file_path=file_path,
+        file_base64=file_base64,
+        file_name=file_name,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_exam_card(
+    periode_akademik_id: Annotated[int, Field(gt=0, description="Academic period ID from siakad_get_exam_card_options.")],
+    jenis_kartu: Annotated[Literal["UTS", "UAS"], Field(description="Exam card type: 'UTS' or 'UAS'.")],
+) -> dict[str, Any]:
+    """Generate UTS/UAS exam card preview data on SIAKAD (POST /akademik/kartu_ujian/cetak_kartu_ujian)."""
+    return await (await _resolve_toolkit()).siakad_get_exam_card(
+        periode_akademik_id=periode_akademik_id,
+        jenis_kartu=jenis_kartu,
+    )
+
+
+@mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
+async def siakad_download_dhs(
+    semesters: Annotated[
+        list[int] | None,
+        Field(description="Optional list of semester numbers to include (defaults to all semesters in KHS)."),
+    ] = None,
+    filename: Annotated[
+        str | None,
+        Field(description="Optional local filename override inside your download workspace."),
+    ] = None,
+) -> dict[str, Any]:
+    """Download student Daftar Hasil Studi (DHS) report from SIAKAD (POST /admin/laporan/khs/download_dhs)."""
+    return await (await _resolve_toolkit()).siakad_download_dhs(semesters=semesters, filename=filename)
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def siakad_get_payment_form(
+    tagihan_id: Annotated[int, Field(gt=0, description="Unpaid invoice ID from siakad_get_bills.")],
+) -> dict[str, Any]:
+    """Get payment submission form metadata (banks, payment methods, open invoices, deposit) for an invoice."""
+    return await (await _resolve_toolkit()).siakad_get_payment_form(tagihan_id=tagihan_id)
+
+
+@mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
+async def siakad_submit_payment(
+    tagihan_payments: Annotated[
+        list[PaymentAllocationItem],
+        Field(min_length=1, description="List of {tagihan_id, nominal} allocations."),
+    ],
+    metode_pembayaran_id: Annotated[int, Field(gt=0, description="Payment method ID from siakad_get_payment_form.")],
+    tanggal_bayar: Annotated[str, Field(min_length=1, description="Payment date in YYYY-MM-DD format.")],
+    file_path: Annotated[
+        str | None,
+        Field(description="Local transfer proof file (.jpg/.jpeg/.png/.pdf, max 5MB; stdio mode)."),
+    ] = None,
+    file_base64: Annotated[
+        str | None,
+        Field(description="Base64-encoded transfer proof for remote clients (.jpg/.jpeg/.png/.pdf, max 5MB)."),
+    ] = None,
+    file_name: Annotated[
+        str | None,
+        Field(description="Filename (e.g. 'bukti.jpg') when providing file_base64."),
+    ] = None,
+    total_bayar: Annotated[int | None, Field(ge=0, description="Optional cash transfer amount (defaults to total_tagihan - deposit_amount).")] = None,
+    deposit_amount: Annotated[int, Field(ge=0, description="Optional deposit balance to apply.")] = 0,
+    bank_id: Annotated[int | None, Field(gt=0, description="Optional bank ID from siakad_get_payment_form.")] = None,
+    no_ref: Annotated[str, Field(description="Optional transfer reference number.")] = "",
+    confirm_submit: Annotated[
+        bool,
+        Field(description="Must be True to submit payment confirmation; False performs a dry-run validation."),
+    ] = False,
+) -> dict[str, Any]:
+    """MUTATION: Validate or submit a tuition payment confirmation with proof upload on SIAKAD (/akademik/tagihan/bayar). Requires confirm_submit=True."""
+    return await (await _resolve_toolkit()).siakad_submit_payment(
+        tagihan_payments=tagihan_payments,
+        metode_pembayaran_id=metode_pembayaran_id,
+        tanggal_bayar=tanggal_bayar,
+        file_path=file_path,
+        file_base64=file_base64,
+        file_name=file_name,
+        total_bayar=total_bayar,
+        deposit_amount=deposit_amount,
+        bank_id=bank_id,
+        no_ref=no_ref,
+        confirm_submit=confirm_submit,
+    )
+
+
+@mcp.tool(annotations=_DESTRUCTIVE_WRITE_TOOL)
+async def siakad_cancel_payment(
+    payment_id: Annotated[int, Field(gt=0, description="Unconfirmed payment ID from siakad_get_payment_history.")],
+    confirm_cancel: Annotated[
+        bool,
+        Field(description="Must be True to delete the unconfirmed payment; False performs a dry-run inspection."),
+    ] = False,
+) -> dict[str, Any]:
+    """MUTATION (DESTRUCTIVE): Cancel/delete an unconfirmed payment record on SIAKAD (DELETE /akademik/riwayat_pembayaran/{id}). Requires confirm_cancel=True."""
+    return await (await _resolve_toolkit()).siakad_cancel_payment(
+        payment_id=payment_id,
+        confirm_cancel=confirm_cancel,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def lms_list_class_files(
+    kelas_id: Annotated[int, Field(gt=0, description="Course class ID (kelas_id) from lms_list_classes.")],
+    sesi_number: Annotated[
+        int | None,
+        Field(ge=1, le=32, description="Optional meeting number filter (e.g. 1..16)."),
+    ] = None,
+    include_inline_prompts: Annotated[
+        bool,
+        Field(description="Include inline material descriptions and assignment instructions without attachments."),
+    ] = True,
+    include_announcements: Annotated[
+        bool,
+        Field(description="Include class announcements and announcement attachments."),
+    ] = True,
+) -> dict[str, Any]:
+    """List normalized lecturer materials, assignments, RPS, quizzes, exam files, external links, and announcements for a class."""
+    return await (await _resolve_toolkit()).list_class_files(
+        kelas_id=kelas_id,
+        sesi_number=sesi_number,
+        include_inline_prompts=include_inline_prompts,
+        include_announcements=include_announcements,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def lms_read_document(
+    url_or_path: Annotated[
+        str | None,
+        Field(description="Relative LMS/SIAKAD path (e.g. /download_materi/10/1) or allowed HTTPS URL."),
+    ] = None,
+    file_path: Annotated[
+        str | None,
+        Field(description="Local file path (unrestricted in stdio mode; scoped to user workspace in remote HTTP mode)."),
+    ] = None,
+    file_base64: Annotated[
+        str | None,
+        Field(description="Optional Base64-encoded document content from remote web clients."),
+    ] = None,
+    file_name: Annotated[
+        str | None,
+        Field(description="Filename (required when providing file_base64, e.g. 'materi.pdf')."),
+    ] = None,
+    source: Annotated[
+        Literal["auto", "lms", "siakad"],
+        Field(description="Portal session to use when fetching url_or_path: 'auto', 'lms', or 'siakad'."),
+    ] = "auto",
+    kelas_id: Annotated[
+        int | None,
+        Field(gt=0, description="Optional course class ID to tag this document in the RAG index."),
+    ] = None,
+    sesi_number: Annotated[
+        int | None,
+        Field(ge=1, le=32, description="Optional meeting number tag for RAG metadata."),
+    ] = None,
+    source_kind: Annotated[
+        RagSourceKind,
+        Field(description="Document category for RAG metadata: 'materi', 'tugas', 'rps', 'kuis', 'ujian', 'pengumuman', or 'dokumen'."),
+    ] = "dokumen",
+    title: Annotated[
+        str | None,
+        Field(description="Optional human-readable title override for the document."),
+    ] = None,
+    offset_chars: Annotated[
+        int,
+        Field(ge=0, description="Character offset for reading long documents in pages."),
+    ] = 0,
+    max_chars: Annotated[
+        int,
+        Field(ge=500, le=100000, description="Maximum characters returned per call (default 24000)."),
+    ] = 24000,
+    index_for_rag: Annotated[
+        bool,
+        Field(description="Automatically chunk and store this document in your isolated RAG index for follow-up queries."),
+    ] = True,
+    ocr_mode: Annotated[
+        OcrMode,
+        Field(description="Vision OCR behavior for images or scanned PDFs: 'auto', 'always', or 'never'."),
+    ] = "auto",
+) -> dict[str, Any]:
+    """Read and extract text from a lecturer PDF, DOCX, PPTX, XLSX, TXT/HTML, or scanned/image file (and optionally index into RAG)."""
+    return await (await _resolve_toolkit()).read_document(
+        url_or_path=url_or_path,
+        file_path=file_path,
+        file_base64=file_base64,
+        file_name=file_name,
+        source=source,
+        kelas_id=kelas_id,
+        sesi_number=sesi_number,
+        source_kind=source_kind,
+        title=title,
+        offset_chars=offset_chars,
+        max_chars=max_chars,
+        index_for_rag=index_for_rag,
+        ocr_mode=ocr_mode,
+    )
+
+
+@mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
+async def lms_index_class_materials(
+    kelas_id: Annotated[int, Field(gt=0, description="Course class ID (kelas_id) from lms_list_classes.")],
+    sesi_number: Annotated[
+        int | None,
+        Field(ge=1, le=32, description="Optional meeting number to index only one session."),
+    ] = None,
+    include_inline_prompts: Annotated[
+        bool,
+        Field(description="Also index inline assignment instructions, material notes, and announcements."),
+    ] = True,
+    include_announcements: Annotated[
+        bool,
+        Field(description="Include class announcements and attached files."),
+    ] = True,
+    max_files: Annotated[
+        int,
+        Field(ge=0, le=100, description="Maximum downloadable attachments to process per call (default 25)."),
+    ] = 25,
+    force_reindex: Annotated[
+        bool,
+        Field(description="Re-extract and re-embed files even if their SHA-256 hash matches the existing index."),
+    ] = False,
+    ocr_mode: Annotated[
+        OcrMode,
+        Field(description="Vision OCR mode for scanned PDFs or images: 'auto', 'always', or 'never'."),
+    ] = "auto",
+) -> dict[str, Any]:
+    """Fetch, extract, chunk, and index a class's lecturer materials, assignments, RPS, and announcements into your personal RAG store."""
+    return await (await _resolve_toolkit()).index_class_materials(
+        kelas_id=kelas_id,
+        sesi_number=sesi_number,
+        include_inline_prompts=include_inline_prompts,
+        include_announcements=include_announcements,
+        max_files=max_files,
+        force_reindex=force_reindex,
+        ocr_mode=ocr_mode,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def lms_search_materials(
+    query: Annotated[str, Field(min_length=1, description="Question or keywords to search across indexed lecturer materials and assignments.")],
+    kelas_id: Annotated[
+        int | None,
+        Field(gt=0, description="Optional course class ID filter."),
+    ] = None,
+    source_kind: Annotated[
+        RagSourceKind | None,
+        Field(description="Optional category filter: 'materi', 'tugas', 'rps', 'kuis', 'ujian', 'pengumuman', or 'dokumen'."),
+    ] = None,
+    limit: Annotated[
+        int,
+        Field(ge=1, le=20, description="Maximum number of ranked chunks to return (default 8)."),
+    ] = 8,
+    search_mode: Annotated[
+        SearchMode,
+        Field(description="Retrieval strategy: 'hybrid' (vector + FTS RRF, auto-falls back to FTS), 'vector', or 'keyword'."),
+    ] = "hybrid",
+    include_neighbors: Annotated[
+        bool,
+        Field(description="Include immediate previous_chunk and next_chunk context around each hit."),
+    ] = True,
+) -> dict[str, Any]:
+    """Search indexed lecturer PDFs, slides, assignments, RPS, and announcements via hybrid semantic + Indonesian full-text RAG."""
+    return await (await _resolve_toolkit()).search_materials(
+        query=query,
+        kelas_id=kelas_id,
+        source_kind=source_kind,
+        limit=limit,
+        search_mode=search_mode,
+        include_neighbors=include_neighbors,
+    )
+
+
+@mcp.tool(annotations=_READ_ONLY_TOOL)
+async def lms_list_indexed_materials(
+    kelas_id: Annotated[
+        int | None,
+        Field(gt=0, description="Optional course class ID filter."),
+    ] = None,
+    source_kind: Annotated[
+        RagSourceKind | None,
+        Field(description="Optional source_kind filter."),
+    ] = None,
+    limit: Annotated[
+        int,
+        Field(ge=1, le=200, description="Maximum documents to list (default 50)."),
+    ] = 50,
+) -> dict[str, Any]:
+    """List documents currently indexed in your isolated RAG store along with quota and embedding status."""
+    return await (await _resolve_toolkit()).list_indexed_materials(
+        kelas_id=kelas_id,
+        source_kind=source_kind,
+        limit=limit,
+    )
+
+
+@mcp.tool(annotations=_DESTRUCTIVE_WRITE_TOOL)
+async def lms_delete_indexed_materials(
+    document_id: Annotated[
+        int | None,
+        Field(gt=0, description="Single RAG document ID from lms_list_indexed_materials to remove."),
+    ] = None,
+    kelas_id: Annotated[
+        int | None,
+        Field(gt=0, description="Delete all indexed documents belonging to a class (requires confirm_delete=True)."),
+    ] = None,
+    clear_all: Annotated[
+        bool,
+        Field(description="Delete all indexed documents for your account (requires confirm_delete=True)."),
+    ] = False,
+    confirm_delete: Annotated[
+        bool,
+        Field(description="Required True when deleting by kelas_id or clear_all=True."),
+    ] = False,
+) -> dict[str, Any]:
+    """MUTATION (DESTRUCTIVE): Remove documents from your RAG index by document_id, kelas_id, or clear_all=True."""
+    return await (await _resolve_toolkit()).delete_indexed_materials(
+        document_id=document_id,
+        kelas_id=kelas_id,
+        clear_all=clear_all,
+        confirm_delete=confirm_delete,
     )
 
 
@@ -784,7 +1068,7 @@ async def health_check(_request: Request) -> JSONResponse:
 def _parse_cli_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="stmik-mi-lms-mcp",
-        description="Run the STMIK-MI LMS MCP server over stdio or HTTP.",
+        description="Run the STMIK-MI LMS & SIAKAD MCP server over stdio or HTTP.",
     )
     parser.add_argument(
         "--transport",
@@ -812,7 +1096,9 @@ def _parse_cli_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Run the STMIK-MI LMS MCP server over stdio, streamable-http, or sse."""
+    """Run the STMIK-MI LMS & SIAKAD MCP server over stdio, streamable-http, or sse."""
+    from .http_app import build_http_app
+
     args = _parse_cli_args(argv)
     overrides: dict[str, Any] = {}
     if args.transport is not None:
@@ -841,6 +1127,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         f"port={settings.mcp_port}, path={settings.mcp_path}, "
         f"stateless={settings.mcp_stateless_http}, "
         f"oauth_enabled={settings.oauth_enabled}, "
+        f"postgres_configured={bool(settings.database_url)}, "
         f"static_bearer_enabled={bool(settings.mcp_auth_token)})",
         file=sys.stderr,
         flush=True,
@@ -852,3 +1139,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         log_level="info",
         proxy_headers=True,
     )
+
+
+__all__ = ["LmsToolkit", "ToolkitManager", "get_toolkit", "main", "mcp"]

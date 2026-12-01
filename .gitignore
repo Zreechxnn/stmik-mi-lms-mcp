@@ -10,3 +10,7 @@ data/
 session.json
 *.log
 client_secret*.json
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db

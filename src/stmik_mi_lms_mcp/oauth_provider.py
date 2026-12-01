@@ -1,10 +1,11 @@
-"""Stateless OAuth 2.1 Authorization Server provider bridged to Google Sign-In."""
+"""Stateless OAuth 2.1 Authorization Server provider bridged to Google Sign-In and PostgreSQL."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import html
 import json
 import secrets
 import time
@@ -36,16 +37,20 @@ from mcp.shared.auth import (
     OAuthClientMetadata,
     OAuthToken,
 )
-from pydantic import AnyUrl, BaseModel, ValidationError
+from pydantic import AnyUrl, ValidationError
 from starlette.requests import Request
-from starlette.responses import JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from .client import LmsClient, LmsError, SiakadClient
 from .config import Settings
+from .db import AppDatabase, PostgresAsyncSessionStore, PostgresDatabase
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GOOGLE_USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 GOOGLE_CALLBACK_PATH = "/oauth/google/callback"
+LMS_LINK_PATH = "/oauth/lms-link"
+LMS_LINK_CSRF_COOKIE = "stmik_lms_link_csrf"
 DEFAULT_OAUTH_SCOPES: tuple[str, ...] = ("mcp:tools",)
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
@@ -60,9 +65,27 @@ _TRUSTED_STATIC_REDIRECT_HOSTS: frozenset[str] = frozenset(
         "claude.ai",
     }
 )
-_MAX_TRACKED_JTIS = 2048
 _PENDING_AUTH_TTL_SECONDS = 600
+_LMS_LINK_TTL_SECONDS = 600
 _AUTH_CODE_TTL_SECONDS = 120
+_MAX_LMS_LINK_ATTEMPTS = 5
+
+_NO_STORE_HTML_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate",
+    "Pragma": "no-cache",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; "
+        "img-src data:; "
+        "style-src 'unsafe-inline'; "
+        "script-src 'unsafe-inline'; "
+        "form-action 'self'; "
+        "base-uri 'none'; "
+        "frame-ancestors 'none'"
+    ),
+}
 
 
 def _b64u_encode(data: bytes) -> str:
@@ -94,10 +117,12 @@ def _normalize_url_key(url: str) -> str:
 
 class _IssuedAuthCode(AuthorizationCode):
     jti: str
+    user_id: int | None = None
 
 
 class _IssuedRefreshToken(RefreshToken):
     jti: str
+    user_id: int | None = None
 
 
 class _IssuedAccessToken(AccessToken):
@@ -258,25 +283,288 @@ class _SealedTokenCodec:
         ).hexdigest()
 
 
-def _prune_jti_map(store: dict[str, int], now: int) -> None:
-    expired = [jti for jti, exp in store.items() if exp <= now]
-    for jti in expired:
-        store.pop(jti, None)
-    if len(store) > _MAX_TRACKED_JTIS:
-        overflow = len(store) - _MAX_TRACKED_JTIS
-        for jti in sorted(store, key=lambda key: store[key])[:overflow]:
-            store.pop(jti, None)
+def _render_lms_link_page(
+    *,
+    oauth_email: str,
+    lms_email: str,
+    link_token: str,
+    csrf_token: str,
+    error_message: str | None = None,
+    attempts_remaining: int = _MAX_LMS_LINK_ATTEMPTS,
+) -> str:
+    safe_oauth_email = html.escape(oauth_email, quote=True)
+    safe_lms_email = html.escape(lms_email, quote=True)
+    safe_link_token = html.escape(link_token, quote=True)
+    safe_csrf_token = html.escape(csrf_token, quote=True)
+    error_block = ""
+    if error_message:
+        safe_err = html.escape(error_message, quote=True)
+        error_block = (
+            '<div class="alert-error" role="alert">'
+            f"<strong>Error:</strong> {safe_err} "
+            f"(Sisa percobaan: {int(attempts_remaining)})"
+            "</div>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link rel="icon" href="data:," />
+  <title>Hubungkan Akun LMS &amp; SIAKAD STMIK-MI</title>
+  <style>
+    :root {{
+      color-scheme: light;
+      --bg-page: #F8FAFC;
+      --bg-card: #FFFFFF;
+      --bg-subtle: #F1F5F9;
+      --text-primary: #0F172A;
+      --text-secondary: #475569;
+      --border-card: #CBD5E1;
+      --border-input: #64748B;
+      --accent: #1E3A8A;
+      --accent-hover: #172554;
+      --focus-ring: #1D4ED8;
+      --error-bg: #FEF2F2;
+      --error-border: #B91C1C;
+      --error-text: #991B1B;
+    }}
+    * {{ box-sizing: border-box; }}
+    html {{ font-size: 16px; }}
+    body {{
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: clamp(1rem, 4vw, 2rem);
+      background-color: var(--bg-page);
+      color: var(--text-primary);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.5;
+    }}
+    .card {{
+      width: 100%;
+      max-width: 29rem;
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-card);
+      border-radius: 10px;
+      padding: clamp(1.25rem, 4vw, 2rem);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    }}
+    .org-label {{
+      margin: 0 0 0.375rem 0;
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--accent);
+    }}
+    h1 {{
+      margin: 0 0 0.5rem 0;
+      font-size: 1.375rem;
+      line-height: 1.3;
+      color: var(--text-primary);
+    }}
+    .subtitle {{
+      margin: 0 0 1.25rem 0;
+      font-size: 0.9375rem;
+      color: var(--text-secondary);
+    }}
+    .identity-box {{
+      background-color: var(--bg-subtle);
+      border: 1px solid var(--border-card);
+      border-radius: 6px;
+      padding: 0.75rem 0.875rem;
+      margin-bottom: 1.25rem;
+      font-size: 0.875rem;
+      color: #1E293B;
+      word-break: break-word;
+    }}
+    .alert-error {{
+      background-color: var(--error-bg);
+      border: 1px solid var(--error-border);
+      color: var(--error-text);
+      border-radius: 6px;
+      padding: 0.75rem 0.875rem;
+      margin-bottom: 1rem;
+      font-size: 0.9rem;
+    }}
+    .field {{
+      margin-bottom: 1rem;
+    }}
+    label {{
+      display: block;
+      margin-bottom: 0.375rem;
+      font-size: 0.9375rem;
+      font-weight: 600;
+      color: var(--text-primary);
+    }}
+    input[type="email"],
+    input[type="password"] {{
+      width: 100%;
+      min-height: 44px;
+      padding: 0.625rem 0.75rem;
+      font-size: 1rem;
+      color: var(--text-primary);
+      background-color: var(--bg-card);
+      border: 1px solid var(--border-input);
+      border-radius: 6px;
+    }}
+    .hint {{
+      margin: 0.375rem 0 0 0;
+      font-size: 0.8125rem;
+      color: var(--text-secondary);
+    }}
+    .actions {{
+      display: flex;
+      flex-direction: column;
+      gap: 0.625rem;
+      margin-top: 1.25rem;
+    }}
+    button {{
+      width: 100%;
+      min-height: 44px;
+      padding: 0.625rem 1rem;
+      font-size: 0.9375rem;
+      font-weight: 600;
+      border-radius: 6px;
+      cursor: pointer;
+    }}
+    .btn-primary {{
+      background-color: var(--accent);
+      color: #FFFFFF;
+      border: 1px solid var(--accent);
+    }}
+    .btn-primary:hover:not(:disabled) {{
+      background-color: var(--accent-hover);
+    }}
+    .btn-primary:disabled {{
+      opacity: 0.75;
+      cursor: wait;
+    }}
+    .btn-secondary {{
+      background-color: var(--bg-card);
+      color: var(--text-primary);
+      border: 1px solid var(--border-input);
+    }}
+    .btn-secondary:hover {{
+      background-color: var(--bg-subtle);
+    }}
+    input:focus-visible,
+    button:focus-visible {{
+      outline: 3px solid var(--focus-ring);
+      outline-offset: 2px;
+    }}
+    .status-note {{
+      margin: 0.75rem 0 0 0;
+      font-size: 0.8125rem;
+      color: var(--text-secondary);
+      min-height: 1.25rem;
+    }}
+    .footer-note {{
+      margin: 1rem 0 0 0;
+      font-size: 0.8125rem;
+      color: var(--text-secondary);
+    }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <p class="org-label">STMIK Mardira Indonesia MCP</p>
+    <h1>Hubungkan Akun LMS &amp; SIAKAD</h1>
+    <p class="subtitle">
+      Masukkan kredensial portal mahasiswa agar tool LMS dan SIAKAD dapat mengakses akun Anda secara terisolasi.
+    </p>
+    <div class="identity-box">
+      <strong>Akun Google OAuth:</strong> {safe_oauth_email}
+    </div>
+    {error_block}
+    <form id="lms-link-form" method="post" action="{LMS_LINK_PATH}">
+      <input type="hidden" name="link_token" value="{safe_link_token}" />
+      <input type="hidden" name="csrf_token" value="{safe_csrf_token}" />
+      <div class="field">
+        <label for="lms_email">Email LMS / SIAKAD</label>
+        <input
+          id="lms_email"
+          name="lms_email"
+          type="email"
+          required
+          autocomplete="username"
+          value="{safe_lms_email}"
+        />
+        <p class="hint">
+          Default mengikuti email Google OAuth Anda. Ubah jika email portal LMS kampus berbeda.
+        </p>
+      </div>
+      <div class="field">
+        <label for="lms_password">Password LMS / SIAKAD</label>
+        <input
+          id="lms_password"
+          name="lms_password"
+          type="password"
+          autocomplete="current-password"
+          placeholder="Masukkan password portal LMS"
+        />
+        <p class="hint">
+          Password diverifikasi ke portal kampus lalu disimpan terenkripsi AES-256-GCM khusus akun Anda.
+        </p>
+      </div>
+      <div class="actions">
+        <button id="btn-submit" class="btn-primary" type="submit" name="action" value="connect">
+          Verifikasi &amp; Hubungkan Akun
+        </button>
+        <button id="btn-skip" class="btn-secondary" type="submit" name="action" value="skip" formnovalidate>
+          Lewati dulu (login nanti lewat chat tool)
+        </button>
+      </div>
+      <p id="status-note" class="status-note" aria-live="polite"></p>
+    </form>
+    <p class="footer-note">
+      Anda tetap dapat memperbarui atau menghapus kredensial tersimpan kapan saja melalui tool
+      <code>lms_login_credentials</code> atau <code>lms_logout</code>.
+    </p>
+  </main>
+  <script>
+    (function () {{
+      var form = document.getElementById("lms-link-form");
+      var submitBtn = document.getElementById("btn-submit");
+      var skipBtn = document.getElementById("btn-skip");
+      var statusNote = document.getElementById("status-note");
+      var clickedAction = "connect";
+      if (submitBtn) {{
+        submitBtn.addEventListener("click", function () {{ clickedAction = "connect"; }});
+      }}
+      if (skipBtn) {{
+        skipBtn.addEventListener("click", function () {{ clickedAction = "skip"; }});
+      }}
+      if (form) {{
+        form.addEventListener("submit", function () {{
+          if (clickedAction === "connect" && submitBtn) {{
+            submitBtn.disabled = true;
+            submitBtn.textContent = "Memverifikasi ke LMS & SIAKAD...";
+            if (statusNote) {{
+              statusNote.textContent = "Sedang menghubungi portal STMIK-MI, mohon tunggu...";
+            }}
+          }} else if (statusNote) {{
+            statusNote.textContent = "Melanjutkan ke aplikasi AI...";
+          }}
+        }});
+      }}
+    }})();
+  </script>
+</body>
+</html>"""
 
 
 class GoogleProxyOAuthProvider(
     OAuthAuthorizationServerProvider[_IssuedAuthCode, _IssuedRefreshToken, _IssuedAccessToken]
 ):
-    """Stateless OAuth 2.1 provider using Google Sign-In as upstream identity provider."""
+    """Public multi-tenant OAuth 2.1 provider using Google Sign-In and PostgreSQL."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, db: AppDatabase | None = None) -> None:
         if not settings.oauth_enabled:
             raise ValueError("Google OAuth settings are not configured.")
-        settings.validate_http_security()
+        settings.validate_http_security(require_database_for_oauth=(db is None))
 
         self.settings = settings
         assert settings.mcp_public_url is not None
@@ -285,12 +573,8 @@ class GoogleProxyOAuthProvider(
         self.public_url = settings.mcp_public_url
         self.resource_server_url = f"{self.public_url}{settings.mcp_path}"
         self.google_callback_url = f"{self.public_url}{GOOGLE_CALLBACK_PATH}"
-        self.allowed_emails = frozenset(settings.mcp_oauth_allowed_emails)
         self.codec = _SealedTokenCodec(settings.mcp_oauth_signing_secret)
-
-        self._consumed_states: dict[str, int] = {}
-        self._consumed_codes: dict[str, int] = {}
-        self._revoked_jtis: dict[str, int] = {}
+        self.db: AppDatabase = db if db is not None else PostgresDatabase(settings)
 
     def _build_static_client(self) -> _StaticClientInformation | None:
         if not self.settings.mcp_oauth_client_id or not self.settings.mcp_oauth_client_secret:
@@ -438,8 +722,41 @@ class GoogleProxyOAuthProvider(
         )
         return f"{GOOGLE_AUTH_URL}?{query}"
 
+    def _issue_mcp_code_redirect(
+        self,
+        *,
+        user_id: int,
+        oauth_email: str,
+        client_id: str,
+        scopes: list[str],
+        code_challenge: str,
+        redirect_uri: str,
+        redirect_uri_explicit: bool,
+        resource: str,
+        client_state: str | None,
+    ) -> RedirectResponse:
+        now = int(time.time())
+        code_payload = {
+            "jti": secrets.token_urlsafe(16),
+            "uid": user_id,
+            "cid": client_id,
+            "sub": oauth_email,
+            "sc": scopes,
+            "cc": code_challenge,
+            "ru": redirect_uri,
+            "rue": bool(redirect_uri_explicit),
+            "res": resource,
+            "exp": now + _AUTH_CODE_TTL_SECONDS,
+        }
+        mcp_code = self.codec.seal_json(code_payload, prefix="mc")
+        return RedirectResponse(
+            url=construct_redirect_uri(redirect_uri, code=mcp_code, state=client_state),
+            status_code=302,
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def handle_google_callback(self, request: Request) -> Response:
-        """Complete Google OAuth callback, verify allowed email, and issue MCP auth code."""
+        """Complete Google OAuth callback, upsert public user, and redirect or link LMS."""
         raw_state = request.query_params.get("state") or ""
         pending = self.codec.unseal_json(raw_state, expected_prefix="gst")
         now = int(time.time())
@@ -453,9 +770,9 @@ class GoogleProxyOAuthProvider(
                 headers={"Cache-Control": "no-store"},
             )
 
-        _prune_jti_map(self._consumed_states, now)
         state_jti = str(pending.get("jti") or "")
-        if not state_jti or state_jti in self._consumed_states:
+        consumed = await self.db.consume_jti("state", state_jti, int(pending["exp"]))
+        if not consumed:
             return JSONResponse(
                 {
                     "error": "invalid_request",
@@ -464,7 +781,6 @@ class GoogleProxyOAuthProvider(
                 status_code=400,
                 headers={"Cache-Control": "no-store"},
             )
-        self._consumed_states[state_jti] = int(pending["exp"])
 
         redirect_uri = str(pending["ru"])
         client_state = pending.get("st")
@@ -496,7 +812,7 @@ class GoogleProxyOAuthProvider(
             )
 
         try:
-            email = await self._exchange_google_identity(
+            identity = await self._exchange_google_identity(
                 google_code=google_code,
                 code_verifier=str(pending["uv"]),
             )
@@ -523,25 +839,300 @@ class GoogleProxyOAuthProvider(
                 headers={"Cache-Control": "no-store"},
             )
 
-        code_payload = {
+        user = await self.db.upsert_oauth_user(
+            identity["email"],
+            google_sub=identity.get("sub"),
+            display_name=identity.get("name"),
+        )
+
+        if user.has_lms_password:
+            return self._issue_mcp_code_redirect(
+                user_id=user.id,
+                oauth_email=user.oauth_email,
+                client_id=str(pending["cid"]),
+                scopes=list(pending["sc"]),
+                code_challenge=str(pending["cc"]),
+                redirect_uri=redirect_uri,
+                redirect_uri_explicit=bool(pending["rue"]),
+                resource=str(pending["res"]),
+                client_state=client_state,
+            )
+
+        link_payload = {
             "jti": secrets.token_urlsafe(16),
+            "uid": user.id,
+            "oe": user.oauth_email,
+            "le": user.lms_email or user.oauth_email,
             "cid": pending["cid"],
-            "sub": email,
+            "st": client_state,
             "sc": pending["sc"],
             "cc": pending["cc"],
             "ru": redirect_uri,
             "rue": bool(pending["rue"]),
             "res": pending["res"],
-            "exp": now + _AUTH_CODE_TTL_SECONDS,
+            "att": 0,
+            "exp": now + _LMS_LINK_TTL_SECONDS,
         }
-        mcp_code = self.codec.seal_json(code_payload, prefix="mc")
+        sealed_link = self.codec.seal_json(link_payload, prefix="lt")
+        target = f"{LMS_LINK_PATH}?{urlencode({'lt': sealed_link})}"
         return RedirectResponse(
-            url=construct_redirect_uri(redirect_uri, code=mcp_code, state=client_state),
-            status_code=302,
+            url=target,
+            status_code=303,
             headers={"Cache-Control": "no-store"},
         )
 
-    async def _exchange_google_identity(self, *, google_code: str, code_verifier: str) -> str:
+    def _is_https_request(self, request: Request) -> bool:
+        if request.url.scheme == "https":
+            return True
+        if request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower() == "https":
+            return True
+        host = (request.url.hostname or "").lower()
+        return self.public_url.startswith("https://") and host not in {
+            "testserver",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }
+
+    def _build_link_html_response(
+        self,
+        *,
+        request: Request,
+        link_payload: dict[str, Any],
+        link_token: str,
+        lms_email: str,
+        error_message: str | None = None,
+        status_code: int = 200,
+    ) -> HTMLResponse:
+        csrf_token = secrets.token_urlsafe(24)
+        body = _render_lms_link_page(
+            oauth_email=str(link_payload["oe"]),
+            lms_email=lms_email,
+            link_token=link_token,
+            csrf_token=csrf_token,
+            error_message=error_message,
+            attempts_remaining=max(0, _MAX_LMS_LINK_ATTEMPTS - int(link_payload.get("att") or 0)),
+        )
+        response = HTMLResponse(
+            content=body,
+            status_code=status_code,
+            headers=_NO_STORE_HTML_HEADERS,
+        )
+        response.set_cookie(
+            key=LMS_LINK_CSRF_COOKIE,
+            value=csrf_token,
+            max_age=_LMS_LINK_TTL_SECONDS,
+            path=LMS_LINK_PATH,
+            httponly=True,
+            secure=self._is_https_request(request),
+            samesite="lax",
+        )
+        return response
+
+    async def handle_lms_link_get(self, request: Request) -> Response:
+        """Render the HTTPS LMS/SIAKAD linking form for a newly authenticated OAuth user."""
+        raw_lt = request.query_params.get("lt") or ""
+        link_payload = self.codec.unseal_json(raw_lt, expected_prefix="lt")
+        now = int(time.time())
+        if link_payload is None or int(link_payload.get("exp") or 0) < now:
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "Invalid or expired LMS linking session.",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        lt_jti = str(link_payload.get("jti") or "")
+        if await self.db.is_jti_consumed("link", lt_jti):
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "LMS linking session has already completed.",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return self._build_link_html_response(
+            request=request,
+            link_payload=link_payload,
+            link_token=raw_lt,
+            lms_email=str(link_payload.get("le") or link_payload["oe"]),
+        )
+
+    async def handle_lms_link_post(self, request: Request) -> Response:
+        """Verify submitted LMS/SIAKAD credentials, store encrypted in DB, or skip to MCP redirect."""
+        form = await request.form()
+        raw_lt = str(form.get("link_token") or "")
+        form_csrf = str(form.get("csrf_token") or "")
+        cookie_csrf = request.cookies.get(LMS_LINK_CSRF_COOKIE) or ""
+
+        link_payload = self.codec.unseal_json(raw_lt, expected_prefix="lt")
+        now = int(time.time())
+        if link_payload is None or int(link_payload.get("exp") or 0) < now:
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "Invalid or expired LMS linking session.",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        if (
+            not form_csrf
+            or not cookie_csrf
+            or not hmac.compare_digest(form_csrf, cookie_csrf)
+        ):
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "Invalid CSRF verification token.",
+                },
+                status_code=403,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        lt_jti = str(link_payload.get("jti") or "")
+        lt_exp = int(link_payload["exp"])
+        if await self.db.is_jti_consumed("link", lt_jti):
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "LMS linking session has already completed.",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        user_id = int(link_payload["uid"])
+        oauth_email = str(link_payload["oe"])
+        redirect_uri = str(link_payload["ru"])
+        client_state = link_payload.get("st")
+        action = str(form.get("action") or "connect").strip().lower()
+
+        if action == "skip":
+            if not await self.db.consume_jti("link", lt_jti, lt_exp):
+                return JSONResponse(
+                    {
+                        "error": "invalid_request",
+                        "error_description": "LMS linking session has already completed.",
+                    },
+                    status_code=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+            resp = self._issue_mcp_code_redirect(
+                user_id=user_id,
+                oauth_email=oauth_email,
+                client_id=str(link_payload["cid"]),
+                scopes=list(link_payload["sc"]),
+                code_challenge=str(link_payload["cc"]),
+                redirect_uri=redirect_uri,
+                redirect_uri_explicit=bool(link_payload["rue"]),
+                resource=str(link_payload["res"]),
+                client_state=client_state,
+            )
+            resp.delete_cookie(LMS_LINK_CSRF_COOKIE, path=LMS_LINK_PATH)
+            return resp
+
+        submitted_email = str(form.get("lms_email") or oauth_email).strip().lower()
+        submitted_password = str(form.get("lms_password") or "")
+        if "@" not in submitted_email or not submitted_password:
+            return self._build_link_html_response(
+                request=request,
+                link_payload=link_payload,
+                link_token=raw_lt,
+                lms_email=submitted_email or oauth_email,
+                error_message="Email LMS dan password wajib diisi.",
+                status_code=400,
+            )
+
+        attempts = int(link_payload.get("att") or 0)
+        if attempts >= _MAX_LMS_LINK_ATTEMPTS:
+            await self.db.consume_jti("link", lt_jti, lt_exp)
+            return RedirectResponse(
+                url=construct_redirect_uri(
+                    redirect_uri,
+                    error="access_denied",
+                    error_description="Too many failed LMS verification attempts.",
+                    state=client_state,
+                ),
+                status_code=302,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        user_store = PostgresAsyncSessionStore(self.db, user_id)
+        lms_client = LmsClient(self.settings, user_store)
+        siakad_client = SiakadClient(self.settings, user_store)
+        try:
+            await lms_client.login_with_credentials(submitted_email, submitted_password)
+            try:
+                await siakad_client.login_with_credentials(submitted_email, submitted_password)
+            except LmsError:
+                # LMS succeeded; SIAKAD can still auto-reauth later with saved credentials.
+                pass
+        except LmsError as exc:
+            next_attempts = attempts + 1
+            if next_attempts >= _MAX_LMS_LINK_ATTEMPTS:
+                await self.db.consume_jti("link", lt_jti, lt_exp)
+                return RedirectResponse(
+                    url=construct_redirect_uri(
+                        redirect_uri,
+                        error="access_denied",
+                        error_description="Too many failed LMS verification attempts.",
+                        state=client_state,
+                    ),
+                    status_code=302,
+                    headers={"Cache-Control": "no-store"},
+                )
+            updated_payload = {
+                **link_payload,
+                "le": submitted_email,
+                "att": next_attempts,
+            }
+            updated_lt = self.codec.seal_json(updated_payload, prefix="lt")
+            return self._build_link_html_response(
+                request=request,
+                link_payload=updated_payload,
+                link_token=updated_lt,
+                lms_email=submitted_email,
+                error_message=f"Login LMS gagal: {exc}",
+                status_code=400,
+            )
+        finally:
+            await lms_client.aclose()
+            await siakad_client.aclose()
+
+        if not await self.db.consume_jti("link", lt_jti, lt_exp):
+            return JSONResponse(
+                {
+                    "error": "invalid_request",
+                    "error_description": "LMS linking session has already completed.",
+                },
+                status_code=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        await self.db.set_user_lms_credentials(user_id, submitted_email, submitted_password)
+        resp = self._issue_mcp_code_redirect(
+            user_id=user_id,
+            oauth_email=oauth_email,
+            client_id=str(link_payload["cid"]),
+            scopes=list(link_payload["sc"]),
+            code_challenge=str(link_payload["cc"]),
+            redirect_uri=redirect_uri,
+            redirect_uri_explicit=bool(link_payload["rue"]),
+            resource=str(link_payload["res"]),
+            client_state=client_state,
+        )
+        resp.delete_cookie(LMS_LINK_CSRF_COOKIE, path=LMS_LINK_PATH)
+        return resp
+
+    async def _exchange_google_identity(
+        self, *, google_code: str, code_verifier: str
+    ) -> dict[str, str | None]:
         async with httpx.AsyncClient(timeout=15.0) as http:
             try:
                 token_resp = await http.post(
@@ -587,9 +1178,9 @@ class GoogleProxyOAuthProvider(
         email_verified = userinfo.get("email_verified") is True
         if not email or not email_verified:
             raise PermissionError("Google account email is missing or unverified.")
-        if email not in self.allowed_emails:
-            raise PermissionError("Google account is not authorized for this MCP server.")
-        return email
+        sub = str(userinfo.get("sub") or "").strip() or None
+        name = str(userinfo.get("name") or "").strip() or None
+        return {"email": email, "sub": sub, "name": name}
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
@@ -598,10 +1189,8 @@ class GoogleProxyOAuthProvider(
         if payload is None:
             return None
 
-        now = int(time.time())
-        _prune_jti_map(self._consumed_codes, now)
         jti = str(payload.get("jti") or "")
-        if not jti or jti in self._consumed_codes:
+        if not jti or await self.db.is_jti_consumed("code", jti):
             return None
         if payload.get("cid") != client.client_id:
             return None
@@ -609,6 +1198,7 @@ class GoogleProxyOAuthProvider(
         return _IssuedAuthCode(
             code=authorization_code,
             jti=jti,
+            user_id=int(payload["uid"]) if payload.get("uid") is not None else None,
             scopes=list(payload.get("sc") or DEFAULT_OAUTH_SCOPES),
             expires_at=float(payload["exp"]),
             client_id=str(payload["cid"]),
@@ -626,6 +1216,7 @@ class GoogleProxyOAuthProvider(
         scopes: list[str],
         resource: str | None,
         subject: str | None,
+        user_id: int | None,
     ) -> OAuthToken:
         now = int(time.time())
         target_resource = resource or self.resource_server_url
@@ -638,6 +1229,7 @@ class GoogleProxyOAuthProvider(
                 "jti": secrets.token_urlsafe(16),
                 "cid": client_id,
                 "sub": subject,
+                "uid": user_id,
                 "sc": scopes,
                 "res": target_resource,
                 "iat": now,
@@ -651,6 +1243,7 @@ class GoogleProxyOAuthProvider(
                 "jti": secrets.token_urlsafe(16),
                 "cid": client_id,
                 "sub": subject,
+                "uid": user_id,
                 "sc": scopes,
                 "res": target_resource,
                 "iat": now,
@@ -669,20 +1262,23 @@ class GoogleProxyOAuthProvider(
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: _IssuedAuthCode
     ) -> OAuthToken:
-        now = int(time.time())
-        _prune_jti_map(self._consumed_codes, now)
-        if authorization_code.jti in self._consumed_codes:
+        consumed = await self.db.consume_jti(
+            "code",
+            authorization_code.jti,
+            int(authorization_code.expires_at),
+        )
+        if not consumed:
             raise TokenError(
                 error="invalid_grant",
                 error_description="authorization code has already been used",
             )
-        self._consumed_codes[authorization_code.jti] = int(authorization_code.expires_at)
 
         return self._issue_tokens(
             client_id=client.client_id,
             scopes=authorization_code.scopes,
             resource=authorization_code.resource,
             subject=authorization_code.subject,
+            user_id=authorization_code.user_id,
         )
 
     async def load_refresh_token(
@@ -692,10 +1288,8 @@ class GoogleProxyOAuthProvider(
         if payload is None or payload.get("typ") != "rt":
             return None
 
-        now = int(time.time())
-        _prune_jti_map(self._revoked_jtis, now)
         jti = str(payload.get("jti") or "")
-        if not jti or jti in self._revoked_jtis:
+        if not jti or await self.db.is_jti_consumed("revoked", jti):
             return None
         if payload.get("cid") != client.client_id:
             return None
@@ -703,6 +1297,7 @@ class GoogleProxyOAuthProvider(
         return _IssuedRefreshToken(
             token=refresh_token,
             jti=jti,
+            user_id=int(payload["uid"]) if payload.get("uid") is not None else None,
             client_id=str(payload["cid"]),
             scopes=list(payload.get("sc") or DEFAULT_OAUTH_SCOPES),
             expires_at=int(payload["exp"]),
@@ -716,21 +1311,21 @@ class GoogleProxyOAuthProvider(
         refresh_token: _IssuedRefreshToken,
         scopes: list[str],
     ) -> OAuthToken:
-        now = int(time.time())
-        _prune_jti_map(self._revoked_jtis, now)
-        if refresh_token.jti in self._revoked_jtis:
+        exp = refresh_token.expires_at or (
+            int(time.time()) + self.settings.mcp_oauth_refresh_ttl_seconds
+        )
+        revoked_now = await self.db.consume_jti("revoked", refresh_token.jti, exp)
+        if not revoked_now:
             raise TokenError(
                 error="invalid_grant",
                 error_description="refresh token has been revoked",
             )
-        self._revoked_jtis[refresh_token.jti] = refresh_token.expires_at or (
-            now + self.settings.mcp_oauth_refresh_ttl_seconds
-        )
         return self._issue_tokens(
             client_id=client.client_id,
             scopes=scopes,
             resource=refresh_token.resource,
             subject=refresh_token.subject,
+            user_id=refresh_token.user_id,
         )
 
     async def load_access_token(self, token: str) -> _IssuedAccessToken | None:
@@ -738,16 +1333,17 @@ class GoogleProxyOAuthProvider(
         if payload is None or payload.get("typ") != "at":
             return None
 
-        now = int(time.time())
-        _prune_jti_map(self._revoked_jtis, now)
         jti = str(payload.get("jti") or "")
-        if not jti or jti in self._revoked_jtis:
+        if not jti or await self.db.is_jti_consumed("revoked", jti):
             return None
 
+        now = int(time.time())
         exp = int(payload.get("exp") or 0)
         if exp < now:
             return None
 
+        uid = int(payload["uid"]) if payload.get("uid") is not None else None
+        subject = payload.get("sub")
         return _IssuedAccessToken(
             token=token,
             jti=jti,
@@ -755,15 +1351,19 @@ class GoogleProxyOAuthProvider(
             scopes=list(payload.get("sc") or DEFAULT_OAUTH_SCOPES),
             expires_at=exp,
             resource=payload.get("res") or self.resource_server_url,
-            subject=payload.get("sub"),
-            claims={"iss": self.public_url},
+            subject=subject,
+            claims={
+                "iss": self.public_url,
+                "uid": uid,
+                "email": subject,
+            },
         )
 
     async def revoke_token(self, token: _IssuedAccessToken | _IssuedRefreshToken) -> None:
-        now = int(time.time())
-        _prune_jti_map(self._revoked_jtis, now)
-        exp = token.expires_at or (now + self.settings.mcp_oauth_refresh_ttl_seconds)
-        self._revoked_jtis[token.jti] = exp
+        exp = token.expires_at or (
+            int(time.time()) + self.settings.mcp_oauth_refresh_ttl_seconds
+        )
+        await self.db.consume_jti("revoked", token.jti, exp)
 
 
 class StatelessRegistrationHandler:
@@ -886,6 +1486,6 @@ class DualTokenVerifier(TokenVerifier):
                     scopes=list(DEFAULT_OAUTH_SCOPES),
                     resource=self.provider.resource_server_url,
                     subject="static-bearer",
-                    claims={"iss": self.provider.public_url},
+                    claims={"iss": self.provider.public_url, "uid": None},
                 )
         return await self.provider.load_access_token(token)

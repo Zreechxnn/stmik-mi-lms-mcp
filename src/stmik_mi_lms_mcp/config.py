@@ -1,14 +1,17 @@
-"""Configuration and input-validation helpers for the STMIK-MI LMS MCP server."""
+"""Configuration and input-validation helpers for the STMIK-MI LMS & SIAKAD MCP server."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
+import re
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(dotenv_path=PROJECT_ROOT / ".env", override=False)
@@ -20,6 +23,43 @@ DEFAULT_MAX_ASSIGNMENT_BYTES: int = 3 * 1024 * 1024  # Matches LMS 3MB upload li
 DEFAULT_MAX_QUIZ_BYTES: int = 10 * 1024 * 1024
 ALLOWED_EXAM_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
 DEFAULT_MAX_EXAM_BYTES: int = 5 * 1024 * 1024  # Matches LMS SoalUjianUpload 5MB .pdf limit
+ALLOWED_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+DEFAULT_MAX_PHOTO_BYTES: int = 2 * 1024 * 1024
+ALLOWED_PAYMENT_PROOF_EXTENSIONS: frozenset[str] = frozenset(
+    {".jpg", ".jpeg", ".png", ".pdf"}
+)
+DEFAULT_MAX_PAYMENT_PROOF_BYTES: int = 5 * 1024 * 1024
+ALLOWED_RESEARCH_EXTENSIONS: frozenset[str] = frozenset({".pdf"})
+DEFAULT_MAX_RESEARCH_BYTES: int = 5 * 1024 * 1024  # Matches SIAKAD 5MB .pdf proposal limit
+ALLOWED_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".xlsm",
+        ".txt",
+        ".md",
+        ".csv",
+        ".tsv",
+        ".json",
+        ".html",
+        ".htm",
+        ".xml",
+        ".sql",
+        ".py",
+        ".java",
+        ".js",
+        ".ts",
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+    }
+)
+DEFAULT_MAX_RAG_FILE_BYTES: int = 15 * 1024 * 1024
+
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
 def _is_vercel_env() -> bool:
@@ -86,16 +126,54 @@ def _env_csv(name: str) -> list[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
-def is_allowed_stmik_url(url: str) -> bool:
-    """Return True if URL uses HTTPS and points to lms/stmik-mi.ac.id domain."""
+def _default_allowed_domains() -> tuple[str, ...]:
+    raw = os.environ.get("LMS_ALLOWED_DOMAINS")
+    if raw is None:
+        return ("stmik-mi.ac.id",)
+    return tuple(
+        item.strip().lower().lstrip(".")
+        for item in raw.split(",")
+        if item.strip()
+    )
+
+
+def is_valid_https_url(url: str) -> bool:
+    """Return True if URL uses HTTPS, has a valid hostname/port, and has no embedded credentials."""
     parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
+    try:
+        port = parsed.port
+    except ValueError:
         return False
-    host = parsed.hostname.lower()
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    return (
+        parsed.scheme == "https"
+        and bool(parsed.hostname)
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def extract_hostname(url: str) -> str:
+    """Return the normalized lowercase hostname for a URL."""
+    hostname = urlparse(url).hostname
+    if not hostname:
+        raise ValueError(f"URL is missing a hostname: {url}")
+    return hostname.lower()
+
+
+def is_allowed_stmik_url(url: str) -> bool:
+    """Return True if URL uses HTTPS and points to the stmik-mi.ac.id domain."""
+    if not is_valid_https_url(url):
+        return False
+    host = extract_hostname(url)
     return host == "stmik-mi.ac.id" or host.endswith(".stmik-mi.ac.id")
 
 
 McpTransport = Literal["stdio", "streamable-http", "sse"]
+DatabaseSslMode = Literal["disable", "prefer", "require"]
+RagEmbeddingProvider = Literal["auto", "gemini", "openai", "none"]
+
 _RESERVED_MCP_PATHS: frozenset[str] = frozenset(
     {
         "/",
@@ -105,6 +183,8 @@ _RESERVED_MCP_PATHS: frozenset[str] = frozenset(
         "/register",
         "/revoke",
         "/oauth/google/callback",
+        "/oauth/lms-link",
+        "/downloads",
     }
 )
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
@@ -123,8 +203,14 @@ class Settings(BaseModel):
     model_config = ConfigDict(validate_default=True)
 
     base_url: str = Field(
-        default_factory=lambda: _env_str("LMS_BASE_URL", "https://lms.stmik-mi.ac.id") or "https://lms.stmik-mi.ac.id"
+        default_factory=lambda: _env_str("LMS_BASE_URL", "https://lms.stmik-mi.ac.id")
+        or "https://lms.stmik-mi.ac.id"
     )
+    siakad_base_url: str = Field(
+        default_factory=lambda: _env_str("SIAKAD_BASE_URL", "https://siakadmi.stmik-mi.ac.id")
+        or "https://siakadmi.stmik-mi.ac.id"
+    )
+    # Local stdio / static-bearer fallback only; public OAuth users never read these.
     email: str | None = Field(default_factory=lambda: _env_str("LMS_EMAIL"))
     password: str | None = Field(default_factory=lambda: os.environ.get("LMS_PASSWORD") or None)
     download_dir: Path = Field(
@@ -133,13 +219,20 @@ class Settings(BaseModel):
     session_path: Path = Field(
         default_factory=lambda: Path(_env_str("LMS_SESSION_PATH") or _default_session_path())
     )
+    allowed_domains: tuple[str, ...] = Field(default_factory=_default_allowed_domains)
     request_timeout_seconds: float = 30.0
 
     mcp_transport: McpTransport = Field(
-        default_factory=lambda: (_env_str("MCP_TRANSPORT", "streamable-http" if _is_vercel_env() else "stdio") or "stdio").lower()  # type: ignore[return-value]
+        default_factory=lambda: (
+            _env_str("MCP_TRANSPORT", "streamable-http" if _is_vercel_env() else "stdio")
+            or "stdio"
+        ).lower()  # type: ignore[return-value]
     )
     mcp_host: str = Field(
-        default_factory=lambda: _env_str("MCP_HOST", "0.0.0.0" if _is_vercel_env() else "127.0.0.1") or "127.0.0.1"
+        default_factory=lambda: _env_str(
+            "MCP_HOST", "0.0.0.0" if _is_vercel_env() else "127.0.0.1"
+        )
+        or "127.0.0.1"
     )
     mcp_port: int = Field(
         default_factory=lambda: _env_int("MCP_PORT", 8000, fallback_name="PORT"),
@@ -159,9 +252,11 @@ class Settings(BaseModel):
 
     mcp_public_url: str | None = Field(default_factory=_default_public_url)
     google_client_id: str | None = Field(default_factory=lambda: _env_str("GOOGLE_CLIENT_ID"))
-    google_client_secret: str | None = Field(default_factory=lambda: _env_str("GOOGLE_CLIENT_SECRET"))
-    mcp_oauth_allowed_emails: list[str] = Field(
-        default_factory=lambda: _env_csv("MCP_OAUTH_ALLOWED_EMAILS")
+    google_client_secret: str | None = Field(
+        default_factory=lambda: _env_str("GOOGLE_CLIENT_SECRET")
+    )
+    mcp_oauth_public_access: bool = Field(
+        default_factory=lambda: _env_bool("MCP_OAUTH_PUBLIC_ACCESS", True)
     )
     mcp_oauth_signing_secret: str | None = Field(
         default_factory=lambda: _env_str("MCP_OAUTH_SIGNING_SECRET")
@@ -189,15 +284,95 @@ class Settings(BaseModel):
         le=31536000,
     )
 
-    @field_validator("base_url")
+    database_url: str | None = Field(default_factory=lambda: _env_str("DATABASE_URL"))
+    database_ssl_mode: DatabaseSslMode | None = Field(
+        default_factory=lambda: (
+            _env_str("DATABASE_SSL_MODE").lower()  # type: ignore[union-attr]
+            if _env_str("DATABASE_SSL_MODE")
+            else None
+        )
+    )
+    database_pool_min_size: int = Field(
+        default_factory=lambda: _env_int("DATABASE_POOL_MIN_SIZE", 1),
+        ge=1,
+        le=20,
+    )
+    database_pool_max_size: int = Field(
+        default_factory=lambda: _env_int(
+            "DATABASE_POOL_MAX_SIZE", 2 if _is_vercel_env() else 10
+        ),
+        ge=1,
+        le=50,
+    )
+    credential_encryption_key: str | None = Field(
+        default_factory=lambda: _env_str("CREDENTIAL_ENCRYPTION_KEY")
+    )
+
+    rag_embedding_provider: RagEmbeddingProvider = Field(
+        default_factory=lambda: (
+            _env_str("RAG_EMBEDDING_PROVIDER", "auto") or "auto"
+        ).lower()  # type: ignore[return-value]
+    )
+    gemini_api_key: str | None = Field(default_factory=lambda: _env_str("GEMINI_API_KEY"))
+    openai_api_key: str | None = Field(default_factory=lambda: _env_str("OPENAI_API_KEY"))
+    rag_gemini_embedding_model: str = Field(
+        default_factory=lambda: _env_str("RAG_GEMINI_EMBEDDING_MODEL", "gemini-embedding-001")
+        or "gemini-embedding-001"
+    )
+    rag_openai_embedding_model: str = Field(
+        default_factory=lambda: _env_str("RAG_OPENAI_EMBEDDING_MODEL", "text-embedding-3-small")
+        or "text-embedding-3-small"
+    )
+    rag_embedding_dimensions: int = Field(
+        default_factory=lambda: _env_int("RAG_EMBEDDING_DIMENSIONS", 768),
+        ge=256,
+        le=1536,
+    )
+    rag_ocr_enabled: bool = Field(
+        default_factory=lambda: _env_bool("RAG_OCR_ENABLED", True)
+    )
+    rag_gemini_ocr_model: str = Field(
+        default_factory=lambda: _env_str("RAG_GEMINI_OCR_MODEL", "gemini-2.5-flash")
+        or "gemini-2.5-flash"
+    )
+    rag_openai_ocr_model: str = Field(
+        default_factory=lambda: _env_str("RAG_OPENAI_OCR_MODEL", "gpt-4o-mini") or "gpt-4o-mini"
+    )
+    rag_max_file_bytes: int = Field(
+        default_factory=lambda: _env_int("RAG_MAX_FILE_BYTES", DEFAULT_MAX_RAG_FILE_BYTES),
+        ge=1024,
+        le=50 * 1024 * 1024,
+    )
+    rag_max_docs_per_user: int = Field(
+        default_factory=lambda: _env_int("RAG_MAX_DOCS_PER_USER", 200),
+        ge=1,
+        le=5000,
+    )
+    rag_max_chunks_per_user: int = Field(
+        default_factory=lambda: _env_int("RAG_MAX_CHUNKS_PER_USER", 10_000),
+        ge=10,
+        le=200_000,
+    )
+    rag_db_path: Path | None = Field(
+        default_factory=lambda: Path(raw) if (raw := _env_str("RAG_DB_PATH")) else None
+    )
+
+    @field_validator("base_url", "siakad_base_url")
     @classmethod
     def _validate_base_url(cls, value: str) -> str:
         normalized = value.strip().rstrip("/")
-        if not is_allowed_stmik_url(normalized):
-            raise ValueError(
-                "LMS_BASE_URL must be an HTTPS URL under the stmik-mi.ac.id domain."
-            )
+        if not is_valid_https_url(normalized):
+            raise ValueError("LMS_BASE_URL and SIAKAD_BASE_URL must be valid HTTPS URLs.")
         return normalized
+
+    @field_validator("allowed_domains")
+    @classmethod
+    def _normalize_allowed_domains(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(
+            item.strip().lower().lstrip(".")
+            for item in value
+            if item and item.strip()
+        )
 
     @field_validator("mcp_path")
     @classmethod
@@ -205,9 +380,13 @@ class Settings(BaseModel):
         normalized = "/" + value.strip().lstrip("/")
         if len(normalized) > 1:
             normalized = normalized.rstrip("/")
-        if normalized in _RESERVED_MCP_PATHS or normalized.startswith("/.well-known"):
+        if (
+            normalized in _RESERVED_MCP_PATHS
+            or normalized.startswith("/.well-known")
+            or normalized.startswith("/downloads/")
+        ):
             raise ValueError(
-                f"MCP_PATH {normalized!r} is reserved for health probes or OAuth endpoints."
+                f"MCP_PATH {normalized!r} is reserved for health probes, downloads, or OAuth endpoints."
             )
         return normalized
 
@@ -218,10 +397,24 @@ class Settings(BaseModel):
         "mcp_oauth_signing_secret",
         "mcp_oauth_client_id",
         "mcp_oauth_client_secret",
+        "database_url",
+        "credential_encryption_key",
     )
     @classmethod
     def _normalize_optional_secret(cls, value: str | None) -> str | None:
         return _clean_optional(value)
+
+    @field_validator("database_url")
+    @classmethod
+    def _validate_database_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlparse(value)
+        if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+            raise ValueError(
+                "DATABASE_URL must be a valid postgresql:// or postgres:// connection string."
+            )
+        return value
 
     @field_validator("mcp_public_url")
     @classmethod
@@ -246,29 +439,55 @@ class Settings(BaseModel):
             )
         return normalized
 
-    @field_validator("mcp_oauth_allowed_emails")
-    @classmethod
-    def _normalize_allowed_emails(cls, value: list[str]) -> list[str]:
-        normalized: list[str] = []
-        seen: set[str] = set()
-        for raw_email in value:
-            email = raw_email.strip().lower()
-            if not email:
-                continue
-            if "@" not in email or email.startswith("@") or email.endswith("@"):
-                raise ValueError(f"Invalid email in MCP_OAUTH_ALLOWED_EMAILS: {raw_email!r}")
-            if email not in seen:
-                seen.add(email)
-                normalized.append(email)
-        return normalized
+    @model_validator(mode="after")
+    def _normalize_pool_and_ssl(self) -> Settings:
+        if self.database_pool_max_size < self.database_pool_min_size:
+            raise ValueError("DATABASE_POOL_MAX_SIZE must be >= DATABASE_POOL_MIN_SIZE.")
+        if self.database_ssl_mode is None:
+            if self.database_url:
+                host = (urlparse(self.database_url).hostname or "").lower()
+                self.database_ssl_mode = "prefer" if host in _LOOPBACK_HOSTS else "require"
+            else:
+                self.database_ssl_mode = "require"
+        return self
+
+    @staticmethod
+    def _host_and_port(url: str) -> tuple[str, int]:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return host, port
+
+    def is_allowed_url(self, url: str) -> bool:
+        """Return True if URL uses HTTPS and targets a configured LMS/SIAKAD host or domain."""
+        if not is_valid_https_url(url):
+            return False
+        target_host, target_port = self._host_and_port(url)
+        allowed_endpoints = {
+            self._host_and_port(self.base_url),
+            self._host_and_port(self.siakad_base_url),
+        }
+        if (target_host, target_port) in allowed_endpoints:
+            return True
+        if target_port == 443 and any(
+            target_host == domain or target_host.endswith(f".{domain}")
+            for domain in self.allowed_domains
+        ):
+            return True
+        return False
 
     @property
     def oauth_enabled(self) -> bool:
         """Return True when Google OAuth 2.1 proxy configuration is present."""
         return bool(self.google_client_id or self.google_client_secret)
 
-    def validate_http_security(self) -> None:
-        """Fail closed if HTTP transport lacks valid Bearer or OAuth configuration."""
+    @property
+    def effective_encryption_secret(self) -> str | None:
+        """Return explicit CREDENTIAL_ENCRYPTION_KEY or fallback to MCP_OAUTH_SIGNING_SECRET."""
+        return self.credential_encryption_key or self.mcp_oauth_signing_secret
+
+    def validate_http_security(self, *, require_database_for_oauth: bool = True) -> None:
+        """Fail closed if HTTP transport lacks valid Bearer, OAuth, or database config."""
         if self.mcp_transport == "stdio":
             return
 
@@ -276,6 +495,9 @@ class Settings(BaseModel):
             raise ValueError(
                 "MCP_OAUTH_CLIENT_ID and MCP_OAUTH_CLIENT_SECRET must both be set together."
             )
+
+        if self.credential_encryption_key and len(self.credential_encryption_key) < 32:
+            raise ValueError("CREDENTIAL_ENCRYPTION_KEY must be at least 32 characters long.")
 
         if self.oauth_enabled:
             missing: list[str] = []
@@ -287,8 +509,8 @@ class Settings(BaseModel):
                 missing.append("MCP_PUBLIC_URL")
             if not self.mcp_oauth_signing_secret:
                 missing.append("MCP_OAUTH_SIGNING_SECRET")
-            if not self.mcp_oauth_allowed_emails:
-                missing.append("MCP_OAUTH_ALLOWED_EMAILS")
+            if require_database_for_oauth and not self.database_url:
+                missing.append("DATABASE_URL")
             if missing:
                 raise ValueError(
                     "Google OAuth 2.1 requires the following environment variables: "
@@ -297,6 +519,11 @@ class Settings(BaseModel):
             if len(self.mcp_oauth_signing_secret or "") < 32:
                 raise ValueError(
                     "MCP_OAUTH_SIGNING_SECRET must be at least 32 characters long."
+                )
+            if not self.mcp_oauth_public_access:
+                raise ValueError(
+                    "MCP_OAUTH_PUBLIC_ACCESS=false is unsupported; set MCP_OAUTH_PUBLIC_ACCESS=true "
+                    "or disable Google OAuth and use MCP_AUTH_TOKEN."
                 )
             if not self.mcp_oauth_dcr_enabled and not self.mcp_oauth_client_id:
                 raise ValueError(
@@ -316,15 +543,116 @@ class Settings(BaseModel):
         """Dedicated persistent Mozilla Firefox profile directory for Google SSO."""
         return self.session_path.parent / "firefox-profile"
 
+    @property
+    def resolved_rag_db_path(self) -> Path:
+        """Path to the local SQLite FTS5 RAG index when PostgreSQL is not active."""
+        if self.rag_db_path is not None:
+            return self.rag_db_path
+        if _is_vercel_env():
+            return Path("/tmp/stmik-mi-lms/rag_index.sqlite3")
+        return self.session_path.parent / "rag_index.sqlite3"
+
+    def effective_embedding_backend(self) -> tuple[str | None, str | None]:
+        """Return active (provider, model_name) for embeddings, or (None, None) for FTS-only."""
+        mode = self.rag_embedding_provider
+        if mode == "none":
+            return None, None
+        if mode == "gemini" or (mode == "auto" and self.gemini_api_key):
+            if self.gemini_api_key:
+                return "gemini", self.rag_gemini_embedding_model
+            return None, None
+        if mode == "openai" or (mode == "auto" and self.openai_api_key):
+            if self.openai_api_key:
+                return "openai", self.rag_openai_embedding_model
+            return None, None
+        return None, None
+
+
+def sanitize_upload_filename(raw_name: str) -> str:
+    """Normalize an upload filename, rejecting traversal segments."""
+    base = Path(raw_name).name.strip()
+    cleaned = _INVALID_FILENAME_CHARS_RE.sub("_", base).strip(". ")
+    if not cleaned or cleaned in {".", ".."}:
+        raise ValueError(f"Invalid upload filename: {raw_name!r}")
+    return cleaned
+
+
+def validate_upload_bytes(
+    raw_bytes: bytes,
+    filename: str,
+    *,
+    allowed_extensions: frozenset[str] | None,
+    max_bytes: int,
+) -> tuple[str, bytes]:
+    """Validate in-memory upload bytes and filename against size and extension limits."""
+    safe_name = sanitize_upload_filename(filename)
+    size = len(raw_bytes)
+    if size <= 0:
+        raise ValueError(f"Upload file is empty: {safe_name}")
+    if size > max_bytes:
+        limit_mb = max_bytes / (1024 * 1024)
+        raise ValueError(
+            f"File '{safe_name}' ({size} bytes) exceeds the {limit_mb:.1f} MB limit."
+        )
+    if allowed_extensions is not None:
+        ext = Path(safe_name).suffix.lower()
+        if ext not in allowed_extensions:
+            allowed_list = ", ".join(sorted(allowed_extensions))
+            raise ValueError(
+                f"Unsupported file extension '{ext or '(none)'}'. Allowed: {allowed_list}"
+            )
+    return safe_name, raw_bytes
+
+
+def decode_base64_upload(
+    file_base64: str,
+    file_name: str | None,
+    *,
+    allowed_extensions: frozenset[str] | None,
+    max_bytes: int,
+) -> tuple[str, bytes]:
+    """Decode base64 upload content (optionally data-URI prefixed) and validate size/extension."""
+    if not file_name or not file_name.strip():
+        raise ValueError("file_name is required when providing file_base64.")
+    payload = file_base64.strip()
+    if not payload:
+        raise ValueError("file_base64 cannot be empty.")
+    if payload.startswith("data:") and "," in payload:
+        _, payload = payload.split(",", 1)
+    compact = "".join(payload.split())
+    max_b64_len = ((max_bytes + 2) // 3) * 4 + 16
+    if len(compact) > max_b64_len:
+        limit_mb = max_bytes / (1024 * 1024)
+        raise ValueError(f"Encoded file exceeds the {limit_mb:.1f} MB upload limit.")
+    try:
+        raw = base64.b64decode(compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("file_base64 is not valid base64 data.") from exc
+    return validate_upload_bytes(
+        raw,
+        file_name,
+        allowed_extensions=allowed_extensions,
+        max_bytes=max_bytes,
+    )
+
 
 def validate_upload_file(
     file_path: str | Path,
     *,
     allowed_extensions: frozenset[str] | None,
     max_bytes: int,
+    allowed_dir: Path | None = None,
 ) -> Path:
-    """Validate an existing local file before multipart upload to the LMS."""
+    """Validate an existing local file before multipart upload to LMS/SIAKAD."""
     resolved = Path(file_path).expanduser().resolve()
+    if allowed_dir is not None:
+        scoped_root = allowed_dir.expanduser().resolve()
+        if not resolved.is_relative_to(scoped_root):
+            raise ValueError(
+                "file_path access outside your user workspace is blocked in remote HTTP mode. "
+                "Provide file_base64 and file_name instead."
+            )
+
     if not resolved.exists() or not resolved.is_file():
         raise ValueError(f"Upload file not found: {file_path}")
 
