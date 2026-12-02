@@ -35,7 +35,7 @@ Copy `.env.example` to `.env` and configure:
   - `DATABASE_SSL_MODE=require`
   - `CREDENTIAL_ENCRYPTION_KEY`: optional >=32-char secret (falls back to HKDF-derived key from `MCP_OAUTH_SIGNING_SECRET`)
 - **Google OAuth 2.1 Proxy**:
-  - `MCP_PUBLIC_URL`: `https://<your-public-domain>` (origin only, no trailing slash)
+  - `MCP_PUBLIC_URL`: `https://<your-public-domain>` (origin only, no trailing slash; on Render, `RENDER_EXTERNAL_URL` is auto-detected if `MCP_PUBLIC_URL` is unset — do not leave an old `.vercel.app` URL here when deploying to Render)
   - `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` (Authorized redirect URI: `https://<your-public-domain>/oauth/google/callback`)
   - `MCP_OAUTH_PUBLIC_ACCESS=true`
   - `MCP_OAUTH_SIGNING_SECRET`: >=32-char random secret
@@ -59,7 +59,7 @@ docker compose up -d --build
 curl http://127.0.0.1:8000/health
 ```
 
-Tables (`mcp_users`, `mcp_portal_sessions`, `mcp_oauth_jti_events`) in [migrations/001_init.sql](migrations/001_init.sql) are created idempotently on HTTP server startup (protected by PostgreSQL advisory lock).
+Tables (`mcp_users`, `mcp_portal_sessions`, `mcp_oauth_jti_events`, `mcp_rag_documents`, `mcp_rag_chunks`) in [migrations/001_init.sql](migrations/001_init.sql) and [migrations/002_rag.sql](migrations/002_rag.sql) are created idempotently on HTTP server startup (protected by PostgreSQL advisory lock).
 
 ## Security Notes
 
