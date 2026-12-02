@@ -42,6 +42,9 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "RAG_EMBEDDING_PROVIDER",
         "RAG_OCR_ENABLED",
         "DATABASE_URL",
+        "GoogleDrive__TokenJson",
+        "GoogleDrive__FolderId",
+        "GOOGLE_DRIVE_MAX_UPLOAD_BYTES",
     ):
         monkeypatch.delenv(key, raising=False)
 

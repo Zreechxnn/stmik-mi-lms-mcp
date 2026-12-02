@@ -29,6 +29,9 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MCP_ALLOW_UNAUTHENTICATED",
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",
+        "GoogleDrive__TokenJson",
+        "GoogleDrive__FolderId",
+        "GOOGLE_DRIVE_MAX_UPLOAD_BYTES",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setattr(server_mod, "_stdio_manager", None)

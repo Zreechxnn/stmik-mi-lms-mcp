@@ -24,6 +24,9 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LMS_SESSION_PATH",
         "LMS_ALLOWED_DOMAINS",
         "DATABASE_URL",
+        "GoogleDrive__TokenJson",
+        "GoogleDrive__FolderId",
+        "GOOGLE_DRIVE_MAX_UPLOAD_BYTES",
     ):
         monkeypatch.delenv(key, raising=False)
 

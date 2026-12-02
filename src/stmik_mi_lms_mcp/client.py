@@ -92,46 +92,6 @@ def _resolve_download_filename(
     return filename
 
 
-def _prune_download_cache(
-    dest_dir: Path,
-    *,
-    max_files: int | None = None,
-    max_bytes: int | None = None,
-    protect: Path | None = None,
-) -> None:
-    """Evict oldest cached files in dest_dir when remote per-user quotas are exceeded."""
-    if max_files is None and max_bytes is None:
-        return
-    entries: list[tuple[float, int, Path]] = []
-    total_bytes = 0
-    for item in dest_dir.iterdir():
-        if not item.is_file():
-            continue
-        try:
-            stat = item.stat()
-        except OSError:
-            continue
-        entries.append((stat.st_mtime, stat.st_size, item))
-        total_bytes += stat.st_size
-
-    count = len(entries)
-    entries.sort(key=lambda entry: (entry[0], entry[2].name))
-    protected_resolved = protect.resolve() if protect is not None else None
-    for _, size, candidate in entries:
-        over_count = max_files is not None and count > max_files
-        over_bytes = max_bytes is not None and total_bytes > max_bytes
-        if not over_count and not over_bytes:
-            break
-        if protected_resolved is not None and candidate.resolve() == protected_resolved:
-            continue
-        try:
-            candidate.unlink(missing_ok=True)
-            count -= 1
-            total_bytes -= size
-        except OSError:
-            continue
-
-
 class LmsError(Exception):
     """Base exception for LMS client errors."""
 
@@ -876,9 +836,6 @@ class _BaseInertiaClient:
         target_filename: str | None = None,
         fallback_filename: str | None = None,
         allow_html: bool = False,
-        overwrite: bool = False,
-        cache_max_files: int | None = None,
-        cache_max_bytes: int | None = None,
     ) -> dict[str, Any]:
         content_type = resp.headers.get("content-type", "").lower()
         if not allow_html and "text/html" in content_type:
@@ -897,7 +854,7 @@ class _BaseInertiaClient:
         if not dest_path.is_relative_to(dest_dir):
             raise LmsValidationError("Invalid download destination path.")
 
-        if not overwrite and dest_path.exists():
+        if dest_path.exists():
             stem, suffix = dest_path.stem, dest_path.suffix
             counter = 1
             while dest_path.exists():
@@ -905,12 +862,6 @@ class _BaseInertiaClient:
                 counter += 1
 
         dest_path.write_bytes(resp.content)
-        _prune_download_cache(
-            dest_dir,
-            max_files=cache_max_files,
-            max_bytes=cache_max_bytes,
-            protect=dest_path,
-        )
         return {
             "saved_path": str(dest_path),
             "filename": dest_path.name,
@@ -961,6 +912,7 @@ class _BaseInertiaClient:
         json_body: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
         allow_html: bool = False,
+        max_bytes: int | None = None,
         target_filename: str | None = None,
         fallback_filename: str | None = None,
     ) -> tuple[bytes, str, str]:
@@ -981,6 +933,11 @@ class _BaseInertiaClient:
                 raise LmsHttpError(
                     "Server returned HTML instead of a downloadable file (session may lack access)."
                 )
+            if max_bytes is not None and len(resp.content) > max_bytes:
+                limit_mb = max_bytes / (1024 * 1024)
+                raise LmsValidationError(
+                    f"Downloaded file exceeds the {limit_mb:.1f} MB limit ({len(resp.content)} bytes)."
+                )
             filename = _resolve_download_filename(
                 resp,
                 target_filename=target_filename,
@@ -996,9 +953,6 @@ class _BaseInertiaClient:
         *,
         target_filename: str | None = None,
         fallback_filename: str | None = None,
-        overwrite: bool = False,
-        cache_max_files: int | None = None,
-        cache_max_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Download a file from an allowed LMS/SIAKAD endpoint into download_dir."""
 
@@ -1012,9 +966,6 @@ class _BaseInertiaClient:
                 resp,
                 target_filename=target_filename,
                 fallback_filename=fallback_filename,
-                overwrite=overwrite,
-                cache_max_files=cache_max_files,
-                cache_max_bytes=cache_max_bytes,
             )
 
         return await self._with_reauth(_run)
@@ -1027,9 +978,6 @@ class _BaseInertiaClient:
         data: dict[str, Any] | None = None,
         target_filename: str | None = None,
         allow_html: bool = False,
-        overwrite: bool = False,
-        cache_max_files: int | None = None,
-        cache_max_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Execute a POST request that returns a downloadable document or PDF."""
 
@@ -1047,9 +995,6 @@ class _BaseInertiaClient:
                 resp,
                 target_filename=target_filename,
                 allow_html=allow_html,
-                overwrite=overwrite,
-                cache_max_files=cache_max_files,
-                cache_max_bytes=cache_max_bytes,
             )
 
         return await self._with_reauth(_run)
@@ -2251,6 +2196,7 @@ class SiakadClient(_BaseInertiaClient):
         self,
         *,
         semesters: Sequence[int] | None = None,
+        max_bytes: int | None = None,
         target_filename: str | None = None,
     ) -> tuple[bytes, str, str]:
         """Fetch Daftar Hasil Studi (DHS) payload bytes without writing to disk."""
@@ -2259,6 +2205,7 @@ class SiakadClient(_BaseInertiaClient):
             "/admin/laporan/khs/download_dhs",
             json_body=body,
             allow_html=True,
+            max_bytes=max_bytes,
             target_filename=target_filename,
             fallback_filename="DHS.pdf",
         )
@@ -2268,9 +2215,6 @@ class SiakadClient(_BaseInertiaClient):
         *,
         semesters: Sequence[int] | None = None,
         filename: str | None = None,
-        overwrite: bool = False,
-        cache_max_files: int | None = None,
-        cache_max_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Download Daftar Hasil Studi (DHS) report via POST /admin/laporan/khs/download_dhs."""
         body = await self._build_dhs_request_body(semesters)
@@ -2279,9 +2223,6 @@ class SiakadClient(_BaseInertiaClient):
             json_body=body,
             target_filename=filename,
             allow_html=True,
-            overwrite=overwrite,
-            cache_max_files=cache_max_files,
-            cache_max_bytes=cache_max_bytes,
         )
 
     async def get_payment_form(self, tagihan_id: int | str) -> dict[str, Any]:

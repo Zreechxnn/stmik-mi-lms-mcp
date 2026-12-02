@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import sys
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from typing import Any
 
 import httpx
 import pytest
@@ -56,9 +55,9 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LMS_EMAIL",
         "LMS_PASSWORD",
         "LMS_DOWNLOAD_DIR",
-        "MCP_MAX_INLINE_DOWNLOAD_BYTES",
-        "MCP_REMOTE_CACHE_MAX_FILES",
-        "MCP_REMOTE_CACHE_MAX_BYTES",
+        "GoogleDrive__TokenJson",
+        "GoogleDrive__FolderId",
+        "GOOGLE_DRIVE_MAX_UPLOAD_BYTES",
         "SIAKAD_BASE_URL",
         "LMS_ALLOWED_DOMAINS",
         "VERCEL",
@@ -280,19 +279,39 @@ async def test_firefox_sso_fails_gracefully_in_headless_linux(
         await login_via_firefox(settings, store)
 
 
-def test_http_bearer_signed_downloads_inline_delivery_and_resources(
-    tmp_path: Path,
-) -> None:
+def test_http_bearer_google_drive_downloads_and_overwrite(tmp_path: Path) -> None:
+    dl_dir = tmp_path / "downloads"
+    drive_token_json = json.dumps(
+        {
+            "token": "stale-token",
+            "refresh_token": "1//refresh-http-test",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "client_id": "drive-client-id",
+            "client_secret": "drive-client-secret",
+            "expiry": "2020-01-01T00:00:00Z",
+        }
+    )
+    root_folder_id = "1HttpTestRootFolder"
     settings = Settings(
         mcp_transport="streamable-http",
         mcp_host="0.0.0.0",
         mcp_auth_token="bearer-secret-token-001",
         mcp_stateless_http=True,
-        download_dir=tmp_path / "downloads",
+        download_dir=dl_dir,
         session_path=tmp_path / "session.json",
-        mcp_max_inline_download_bytes=65_536,
+        google_drive_token_json=drive_token_json,
+        google_drive_folder_id=root_folder_id,
     )
     app = build_http_app(mcp, settings)
+
+    drive_state: dict[str, Any] = {
+        "folders": {},
+        "files": {},
+        "pending": {},
+        "seq": 0,
+        "permissions": [],
+        "refreshed": 0,
+    }
 
     with respx.mock(assert_all_called=False) as mock:
         mock.route(host="testserver").pass_through()
@@ -358,22 +377,115 @@ def test_http_bearer_signed_downloads_inline_delivery_and_resources(
         mock.get("https://siakadmi.stmik-mi.ac.id/download_materi/105/7").mock(
             return_value=httpx.Response(
                 200,
-                headers={"content-type": "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+                headers={"content-type": "application/octet-stream"},
                 content=pptx_bytes,
             )
         )
-        mock.get("https://lms.stmik-mi.ac.id/large.pdf").mock(
+        mock.get("https://siakadmi.stmik-mi.ac.id/akademik/nilai_kuliah").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "component": "Akademik/NilaiKuliah",
+                    "props": {
+                        "nim": "23110533",
+                        "khs": {"nim": "23110533", "khs": [{"semester": 1, "tahun_akademik": "20231"}]},
+                    },
+                    "url": "/akademik/nilai_kuliah",
+                    "version": "v1",
+                },
+            )
+        )
+        mock.post("https://siakadmi.stmik-mi.ac.id/admin/laporan/khs/download_dhs").mock(
             return_value=httpx.Response(
                 200,
                 headers={"content-type": "application/pdf"},
-                content=b"%PDF-1.4\n" + b"X" * 70_000,
+                content=b"%PDF-1.4\ndhs-pdf",
             )
+        )
+
+        def _drive_token(_req: httpx.Request) -> httpx.Response:
+            drive_state["refreshed"] += 1
+            return httpx.Response(200, json={"access_token": "fresh-drive-tok", "expires_in": 3600})
+
+        def _drive_list(request: httpx.Request) -> httpx.Response:
+            q = request.url.params.get("q", "")
+            if "mimeType = 'application/vnd.google-apps.folder'" in q:
+                for fname, fid in drive_state["folders"].items():
+                    if f"name = '{fname}'" in q:
+                        return httpx.Response(200, json={"files": [{"id": fid, "name": fname}]})
+                return httpx.Response(200, json={"files": []})
+
+            matches = [
+                f
+                for f in drive_state["files"].values()
+                if f"'{f['parent']}' in parents" in q and f"name = '{f['name']}'" in q
+            ]
+            return httpx.Response(200, json={"files": matches[:1]})
+
+        def _drive_create_folder(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            fid = f"drv-folder-{len(drive_state['folders']) + 1}"
+            drive_state["folders"][body["name"]] = fid
+            return httpx.Response(200, json={"id": fid, "name": body["name"]})
+
+        def _drive_upload_init(request: httpx.Request) -> httpx.Response:
+            drive_state["seq"] += 1
+            sid = f"up-{drive_state['seq']}"
+            meta = json.loads(request.content.decode("utf-8"))
+            file_id = request.url.path.rsplit("/", 1)[-1] if request.method == "PATCH" else f"drv-file-{drive_state['seq']}"
+            drive_state["pending"][sid] = {
+                "id": file_id,
+                "name": meta["name"],
+                "mimeType": meta["mimeType"],
+                "parent": (meta.get("parents") or [drive_state["files"][file_id]["parent"]])[0],
+            }
+            return httpx.Response(
+                200,
+                headers={"Location": f"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id={sid}"},
+            )
+
+        def _drive_upload_put(request: httpx.Request) -> httpx.Response:
+            sid = request.url.params["upload_id"]
+            p = drive_state["pending"].pop(sid)
+            fid = p["id"]
+            perms = drive_state["files"].get(fid, {}).get("permissions", [])
+            rec = {
+                "id": fid,
+                "name": p["name"],
+                "mimeType": p["mimeType"],
+                "size": str(len(request.content)),
+                "parent": p["parent"],
+                "webViewLink": f"https://drive.google.com/file/d/{fid}/view?usp=drivesdk",
+                "webContentLink": f"https://drive.google.com/uc?id={fid}&export=download",
+                "permissions": perms,
+            }
+            drive_state["files"][fid] = rec
+            drive_state.setdefault("contents", {})[fid] = request.content
+            return httpx.Response(200, json=rec)
+
+        def _drive_perm(request: httpx.Request) -> httpx.Response:
+            fid = request.url.path.split("/")[-2]
+            body = json.loads(request.content.decode("utf-8"))
+            drive_state["permissions"].append({"file_id": fid, **body})
+            perm = {"id": "anyoneWithLink", "type": body["type"], "role": body["role"]}
+            drive_state["files"][fid]["permissions"] = [perm]
+            return httpx.Response(200, json=perm)
+
+        mock.post("https://oauth2.googleapis.com/token").mock(side_effect=_drive_token)
+        mock.get("https://www.googleapis.com/drive/v3/files").mock(side_effect=_drive_list)
+        mock.post("https://www.googleapis.com/drive/v3/files").mock(side_effect=_drive_create_folder)
+        mock.post("https://www.googleapis.com/upload/drive/v3/files").mock(side_effect=_drive_upload_init)
+        mock.patch(path__regex=r"^/upload/drive/v3/files/drv-file-\d+$").mock(
+            side_effect=_drive_upload_init
+        )
+        mock.put("https://www.googleapis.com/upload/drive/v3/files").mock(side_effect=_drive_upload_put)
+        mock.post(path__regex=r"^/drive/v3/files/drv-file-\d+/permissions$").mock(
+            side_effect=_drive_perm
         )
 
         with TestClient(app, base_url="http://localhost:8000") as client:
             auth_headers = {**_MCP_HEADERS, "Authorization": "Bearer bearer-secret-token-001"}
 
-            # Authenticate owner sessions once via Bearer MCP call
             login_resp = client.post(
                 "/mcp",
                 headers=auth_headers,
@@ -388,11 +500,10 @@ def test_http_bearer_signed_downloads_inline_delivery_and_resources(
                 },
             )
             assert login_resp.status_code == 200
-            login_result = _extract_jsonrpc_payload(login_resp.text, login_resp.headers.get("content-type", ""))["result"]
-            assert login_result["isError"] is False
+            assert _extract_jsonrpc_payload(login_resp.text, login_resp.headers.get("content-type", ""))["result"]["isError"] is False
 
-            # 1. Default remote HTTP delivery returns signed download_url & download_path for loopback host
-            url_resp = client.post(
+            # 1. First download creates user subfolder & uploads file to Google Drive (zero disk write)
+            dl1 = client.post(
                 "/mcp",
                 headers=auth_headers,
                 json={
@@ -405,43 +516,26 @@ def test_http_bearer_signed_downloads_inline_delivery_and_resources(
                     },
                 },
             )
-            url_data = _extract_jsonrpc_payload(url_resp.text, url_resp.headers.get("content-type", ""))["result"]
-            assert url_data["isError"] is False
-            sc = url_data["structuredContent"]
-            assert sc["filename"] == "Materi Pertemuan - 7 RASM.pptx"
-            assert sc["download_url"].startswith("http://localhost:8000/downloads/")
-            assert sc["download_path"] == urlparse(sc["download_url"]).path
-            assert "saved_path" not in sc
+            dl1_res = _extract_jsonrpc_payload(dl1.text, dl1.headers.get("content-type", ""))["result"]
+            assert dl1_res["isError"] is False
+            sc1 = dl1_res["structuredContent"]
+            assert sc1["storage"] == "google_drive"
+            assert sc1["filename"] == "Materi Pertemuan - 7 RASM.pptx"
+            assert sc1["content_type"] == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            assert sc1["overwritten"] is False
+            assert sc1["drive_url"].startswith("https://drive.google.com/file/d/")
+            assert sc1["drive_download_url"].startswith("https://drive.google.com/uc?")
+            assert "saved_path" not in sc1
+            assert "download_url" not in sc1
+            assert "download_path" not in sc1
+            assert "file_base64" not in sc1
+            assert len(dl1_res["content"]) == 1
+            assert not dl_dir.exists()
+            assert "u0_owner" in drive_state["folders"]
+            assert drive_state["refreshed"] == 1
 
-            # Untrusted Host must NOT be reflected into download_url
-            evil_resp = client.post(
-                "/mcp",
-                headers={**auth_headers, "Host": "evil.attacker.example"},
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 21,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "lms_download_file",
-                        "arguments": {"kelas_id": 1808, "sesi_number": 7, "kind": "materi"},
-                    },
-                },
-            )
-            evil_sc = _extract_jsonrpc_payload(evil_resp.text, evil_resp.headers.get("content-type", ""))["result"]["structuredContent"]
-            assert "download_url" not in evil_sc
-            assert evil_sc["download_path"].startswith("/downloads/")
-
-            # Signed /downloads/{token} must serve HEAD and GET without Bearer header
-            head_dl = client.head(sc["download_path"])
-            assert head_dl.status_code == 200
-            assert head_dl.headers["content-length"] == str(len(pptx_bytes))
-            get_dl = client.get(sc["download_path"])
-            assert get_dl.status_code == 200
-            assert get_dl.content == pptx_bytes
-            assert "Materi Pertemuan - 7 RASM.pptx" in get_dl.headers["content-disposition"]
-
-            # 2. delivery="base64" returns inline base64 payload
-            b64_resp = client.post(
+            # 2. Second download with same filename overwrites existing Drive file
+            dl2 = client.post(
                 "/mcp",
                 headers=auth_headers,
                 json={
@@ -450,128 +544,63 @@ def test_http_bearer_signed_downloads_inline_delivery_and_resources(
                     "method": "tools/call",
                     "params": {
                         "name": "lms_download_file",
-                        "arguments": {"kelas_id": 1808, "sesi_number": 7, "kind": "materi", "delivery": "base64"},
+                        "arguments": {"kelas_id": 1808, "sesi_number": 7, "kind": "materi"},
                     },
                 },
             )
-            b64_sc = _extract_jsonrpc_payload(b64_resp.text, b64_resp.headers.get("content-type", ""))["result"]["structuredContent"]
-            assert base64.b64decode(b64_sc["file_base64"]) == pptx_bytes
+            sc2 = _extract_jsonrpc_payload(dl2.text, dl2.headers.get("content-type", ""))["result"]["structuredContent"]
+            assert sc2["overwritten"] is True
+            assert sc2["drive_file_id"] == sc1["drive_file_id"]
 
-            # 3. delivery="resource" attaches EmbeddedResource without duplicating base64 in TextContent
-            res_resp = client.post(
+            # 3. SIAKAD DHS also uploads to Google Drive
+            dhs_resp = client.post(
                 "/mcp",
                 headers=auth_headers,
                 json={
                     "jsonrpc": "2.0",
                     "id": 4,
                     "method": "tools/call",
-                    "params": {
-                        "name": "lms_download_file",
-                        "arguments": {"kelas_id": 1808, "sesi_number": 7, "kind": "materi", "delivery": "resource"},
-                    },
+                    "params": {"name": "siakad_download_dhs", "arguments": {}},
                 },
             )
-            res_result = _extract_jsonrpc_payload(res_resp.text, res_resp.headers.get("content-type", ""))["result"]
-            assert "file_base64" not in json.loads(res_result["content"][0]["text"])
-            embedded = res_result["content"][1]
-            assert embedded["type"] == "resource"
-            assert base64.b64decode(embedded["resource"]["blob"]) == pptx_bytes
+            dhs_sc = _extract_jsonrpc_payload(dhs_resp.text, dhs_resp.headers.get("content-type", ""))["result"]["structuredContent"]
+            assert dhs_sc["storage"] == "google_drive"
+            assert dhs_sc["filename"] == "DHS.pdf"
+            assert dhs_sc["drive_url"].startswith("https://drive.google.com/file/d/")
+            assert not dl_dir.exists()
+            assert len(drive_state["permissions"]) == 2
+            assert all(p["type"] == "anyone" and p["role"] == "reader" for p in drive_state["permissions"])
 
-            # 4. delivery="both" returns download_url, file_base64, and EmbeddedResource
-            both_resp = client.post(
-                "/mcp",
-                headers=auth_headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 5,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "lms_download_file",
-                        "arguments": {"kelas_id": 1808, "sesi_number": 7, "kind": "materi", "delivery": "both"},
-                    },
-                },
-            )
-            both_result = _extract_jsonrpc_payload(both_resp.text, both_resp.headers.get("content-type", ""))["result"]
-            assert both_result["structuredContent"]["download_url"].startswith("http://localhost:8000/downloads/")
-            assert base64.b64decode(both_result["structuredContent"]["file_base64"]) == pptx_bytes
-            assert both_result["content"][1]["type"] == "resource"
-
-            # 5. Inline size limit guard blocks oversized base64
-            big_resp = client.post(
-                "/mcp",
-                headers=auth_headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 6,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "lms_download_file",
-                        "arguments": {"url_or_path": "/large.pdf", "delivery": "base64"},
-                    },
-                },
-            )
-            big_result = _extract_jsonrpc_payload(big_resp.text, big_resp.headers.get("content-type", ""))["result"]
-            assert big_result["isError"] is True
-
-            # 6. Native MCP resources/read works for class material and downloaded workspace file
-            read_materi = client.post(
-                "/mcp",
-                headers=auth_headers,
-                json={"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "lms://kelas/1808/sesi/7/materi"}},
-            )
-            materi_contents = _extract_jsonrpc_payload(read_materi.text, read_materi.headers.get("content-type", ""))["result"]["contents"]
-            assert base64.b64decode(materi_contents[0]["blob"]) == pptx_bytes
-
-            read_dl = client.post(
-                "/mcp",
-                headers=auth_headers,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 8,
-                    "method": "resources/read",
-                    "params": {"uri": f"lms://downloads/{quote(sc['filename'])}"},
-                },
-            )
-            dl_contents = _extract_jsonrpc_payload(read_dl.text, read_dl.headers.get("content-type", ""))["result"]["contents"]
-            assert base64.b64decode(dl_contents[0]["blob"]) == pptx_bytes
-
-            # 7. ResourceLink is attached for delivery="auto"
-            assert url_data["content"][1]["type"] == "resource_link"
-            assert url_data["content"][1]["uri"] == "lms://kelas/1808/sesi/7/materi"
+            # 4. Old /downloads/{token} proxy endpoint is no longer exposed
+            assert client.get("/downloads/some-token").status_code == 401
+            assert client.get("/downloads/some-token", headers=auth_headers).status_code == 404
 
 
-def test_remote_zero_disk_inline_cache_pruning_cors_rfc5987_and_cross_worker_secret(
-    tmp_path: Path,
-) -> None:
-    dl_dir = tmp_path / "downloads"
-    sess_file = tmp_path / "session.json"
-    # Short token (<16 chars) still yields deterministic SecretBox across instances
-    settings_w1 = Settings(
+def test_http_bearer_remote_download_fails_clearly_when_drive_not_configured(tmp_path: Path) -> None:
+    partial = Settings(
+        mcp_transport="streamable-http",
+        mcp_host="0.0.0.0",
+        mcp_auth_token="tok",
+        google_drive_folder_id="1OnlyFolderId1234",
+    )
+    with pytest.raises(ValueError, match="must both be set together"):
+        build_http_app(mcp, partial)
+
+    settings = Settings(
         mcp_transport="streamable-http",
         mcp_host="0.0.0.0",
         mcp_auth_token="tok",
         mcp_stateless_http=True,
-        download_dir=dl_dir,
-        session_path=sess_file,
-        mcp_remote_cache_max_files=2,
+        download_dir=tmp_path / "downloads",
+        session_path=tmp_path / "session.json",
     )
-    settings_w2 = Settings(
-        mcp_transport="streamable-http",
-        mcp_host="0.0.0.0",
-        mcp_auth_token="tok",
-        mcp_stateless_http=True,
-        download_dir=dl_dir,
-        session_path=sess_file,
-        mcp_remote_cache_max_files=2,
-    )
-    app_w1 = build_http_app(mcp, settings_w1)
-    app_w2 = build_http_app(mcp, settings_w2)
+    app = build_http_app(mcp, settings)
 
     with respx.mock(assert_all_called=False) as mock:
         mock.route(host="testserver").pass_through()
         mock.route(host="localhost").pass_through()
         mock.get("https://lms.stmik-mi.ac.id/sanctum/csrf-cookie").mock(
-            return_value=httpx.Response(200, headers={"Set-Cookie": "XSRF-TOKEN=x1; Path=/"})
+            return_value=httpx.Response(200, headers={"Set-Cookie": "XSRF-TOKEN=x; Path=/"})
         )
         mock.get("https://lms.stmik-mi.ac.id/login").mock(
             return_value=httpx.Response(200, json={"component": "Auth/Login", "props": {}, "url": "/login", "version": "v1"})
@@ -596,138 +625,19 @@ def test_remote_zero_disk_inline_cache_pruning_cors_rfc5987_and_cross_worker_sec
                 json={"component": "HomeGate/Index", "props": {"auth": {"user": {"id": 1}}}, "url": "/gate", "version": "v1"},
             )
         )
-        mock.get("https://lms.stmik-mi.ac.id/kelas/1808").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "component": "ModulAkademik/Lms/KelasMahasiswa",
-                    "props": {
-                        "siakadApp": "https://siakadmi.stmik-mi.ac.id",
-                        "kelas": {
-                            "id": 1808,
-                            "matakuliah": "RASM",
-                            "matakuliah_id": 105,
-                            "sesi": [
-                                {
-                                    "sesi_id": 42449,
-                                    "sesi": 7,
-                                    "tugas": {
-                                        "tugas_id": 777,
-                                        "nama_tugas": "Tugas 7",
-                                        "lampiran_tugas": "Tugas – 7.pdf",
-                                    },
-                                }
-                            ],
-                        },
-                    },
-                    "url": "/kelas/1808",
-                    "version": "v1",
-                },
-            )
-        )
-        mock.get("https://lms.stmik-mi.ac.id/pengumuman_kelas/get_pengumuman_kelas_by_id/1808").mock(
-            return_value=httpx.Response(200, json=[])
-        )
-        mock.get("https://lms.stmik-mi.ac.id/akademik/download_lampiran_tugas/777").mock(
-            return_value=httpx.Response(
-                200,
-                headers={"content-type": "application/pdf"},
-                content=b"%PDF-1.4\ntugas-7",
-            )
-        )
-        mock.get("https://siakadmi.stmik-mi.ac.id/akademik/nilai_kuliah").mock(
-            return_value=httpx.Response(
-                200,
-                json={
-                    "component": "Akademik/NilaiKuliah",
-                    "props": {
-                        "nim": "23110533",
-                        "khs": {"nim": "23110533", "khs": [{"semester": 1, "tahun_akademik": "20231"}]},
-                    },
-                    "url": "/akademik/nilai_kuliah",
-                    "version": "v1",
-                },
-            )
-        )
-        mock.post("https://siakadmi.stmik-mi.ac.id/admin/laporan/khs/download_dhs").mock(
-            return_value=httpx.Response(
-                200,
-                headers={"content-type": "application/pdf"},
-                content=b"%PDF-1.4\ndhs-pdf",
-            )
-        )
-        mock.get("https://lms.stmik-mi.ac.id/storage/mem.pdf").mock(
-            return_value=httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.4\nmem-only")
-        )
-        for name in ("a.pdf", "b.pdf", "c.pdf"):
-            mock.get(f"https://lms.stmik-mi.ac.id/storage/{name}").mock(
-                return_value=httpx.Response(200, headers={"content-type": "application/pdf"}, content=f"%PDF-1.4\n{name}".encode("ascii"))
-            )
 
-        auth_headers = {**_MCP_HEADERS, "Authorization": "Bearer tok"}
-        with TestClient(app_w1, base_url="http://localhost:8000") as c1:
-            c1.post(
+        with TestClient(app, base_url="http://localhost:8000") as client:
+            auth_headers = {**_MCP_HEADERS, "Authorization": "Bearer tok"}
+            client.post(
                 "/mcp",
                 headers=auth_headers,
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lms_login_credentials", "arguments": {"email": "a@stmik-mi.ac.id", "password": "pw"}}},
             )
-
-            # 1. Zero-disk write when delivery is base64 or resource in remote mode
-            mem_res = c1.post(
+            dl_err = client.post(
                 "/mcp",
                 headers=auth_headers,
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "lms_download_file", "arguments": {"url_or_path": "/storage/mem.pdf", "delivery": "resource"}}},
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "lms_download_file", "arguments": {"url_or_path": "/storage/a.pdf"}}},
             )
-            mem_data = _extract_jsonrpc_payload(mem_res.text, mem_res.headers.get("content-type", ""))["result"]
-            assert mem_data["isError"] is False
-            assert base64.b64decode(mem_data["content"][1]["resource"]["blob"]) == b"%PDF-1.4\nmem-only"
-            assert not (dl_dir / "mem.pdf").exists()
-
-            # 2. Remote cache overwrites duplicates & prunes oldest beyond mcp_remote_cache_max_files=2
-            for idx, name in enumerate(("a.pdf", "a.pdf", "b.pdf", "c.pdf"), start=10):
-                r = c1.post(
-                    "/mcp",
-                    headers=auth_headers,
-                    json={"jsonrpc": "2.0", "id": idx, "method": "tools/call", "params": {"name": "lms_download_file", "arguments": {"url_or_path": f"/storage/{name}"}}},
-                )
-                assert _extract_jsonrpc_payload(r.text, r.headers.get("content-type", ""))["result"]["isError"] is False
-            cached_files = sorted(p.name for p in dl_dir.iterdir() if p.is_file())
-            assert len(cached_files) == 2
-            assert "a_1.pdf" not in cached_files
-
-            # 3. Non-ASCII filename emits RFC 5987 Content-Disposition without UnicodeEncodeError
-            tugas_res = c1.post(
-                "/mcp",
-                headers=auth_headers,
-                json={"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "lms_download_file", "arguments": {"kelas_id": 1808, "sesi_number": 7, "kind": "tugas"}}},
-            )
-            tugas_sc = _extract_jsonrpc_payload(tugas_res.text, tugas_res.headers.get("content-type", ""))["result"]["structuredContent"]
-            assert tugas_sc["filename"] == "Tugas – 7.pdf"
-            dl_path = tugas_sc["download_path"]
-
-            # 4. Expanded resources: tugas & siakad/dhs
-            res_tugas = c1.post(
-                "/mcp",
-                headers=auth_headers,
-                json={"jsonrpc": "2.0", "id": 21, "method": "resources/read", "params": {"uri": "lms://kelas/1808/sesi/7/tugas"}},
-            )
-            assert base64.b64decode(_extract_jsonrpc_payload(res_tugas.text, res_tugas.headers.get("content-type", ""))["result"]["contents"][0]["blob"]) == b"%PDF-1.4\ntugas-7"
-
-            res_dhs = c1.post(
-                "/mcp",
-                headers=auth_headers,
-                json={"jsonrpc": "2.0", "id": 22, "method": "resources/read", "params": {"uri": "lms://siakad/dhs"}},
-            )
-            assert base64.b64decode(_extract_jsonrpc_payload(res_dhs.text, res_dhs.headers.get("content-type", ""))["result"]["contents"][0]["blob"]) == b"%PDF-1.4\ndhs-pdf"
-
-        # 5. Separate worker app_w2 verifies token signed by app_w1, serves CORS OPTIONS, and handles UTF-8 Content-Disposition
-        with TestClient(app_w2, base_url="http://localhost:8000") as c2:
-            opt_resp = c2.options(dl_path)
-            assert opt_resp.status_code == 204
-            assert opt_resp.headers["access-control-allow-origin"] == "*"
-            assert "Content-Disposition" in opt_resp.headers["access-control-expose-headers"]
-
-            dl_resp = c2.get(dl_path)
-            assert dl_resp.status_code == 200
-            assert dl_resp.content == b"%PDF-1.4\ntugas-7"
-            assert "filename*=UTF-8''Tugas%20%E2%80%93%207.pdf" in dl_resp.headers["content-disposition"]
+            dl_res = _extract_jsonrpc_payload(dl_err.text, dl_err.headers.get("content-type", ""))["result"]
+            assert dl_res["isError"] is True
+            assert "GoogleDrive__TokenJson" in dl_res["content"][0]["text"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import os
 import re
 from collections.abc import Mapping
@@ -59,9 +60,9 @@ ALLOWED_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 DEFAULT_MAX_RAG_FILE_BYTES: int = 15 * 1024 * 1024
-DEFAULT_MAX_INLINE_DOWNLOAD_BYTES: int = 4 * 1024 * 1024
-DEFAULT_REMOTE_CACHE_MAX_FILES: int = 20
-DEFAULT_REMOTE_CACHE_MAX_BYTES: int = 50 * 1024 * 1024
+DEFAULT_MAX_DRIVE_UPLOAD_BYTES: int = 50 * 1024 * 1024
+_DRIVE_FOLDER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,128}$")
+_DEFAULT_GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -193,10 +194,62 @@ _RESERVED_MCP_PATHS: frozenset[str] = frozenset(
         "/revoke",
         "/oauth/google/callback",
         "/oauth/lms-link",
-        "/downloads",
     }
 )
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1", "[::1]"})
+
+
+def parse_google_drive_token_json(raw: str) -> dict[str, Any]:
+    """Parse and validate an authorized Google Drive OAuth2 token JSON payload."""
+    cleaned = raw.strip()
+    if len(cleaned) >= 2 and (
+        (cleaned.startswith("'") and cleaned.endswith("'"))
+        or (cleaned.startswith('"') and cleaned.endswith('"'))
+    ):
+        cleaned = cleaned[1:-1].strip()
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError as exc:
+        raise ValueError("GoogleDrive__TokenJson must be a valid JSON object.") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("GoogleDrive__TokenJson must decode to a JSON object.")
+
+    token_uri = _clean_optional(
+        str(parsed.get("token_uri")) if parsed.get("token_uri") is not None else None
+    ) or _DEFAULT_GOOGLE_TOKEN_URI
+    if not is_valid_https_url(token_uri):
+        raise ValueError("GoogleDrive__TokenJson token_uri must be a valid HTTPS URL.")
+
+    token = _clean_optional(
+        str(parsed.get("token")) if parsed.get("token") is not None else None
+    )
+    refresh_token = _clean_optional(
+        str(parsed.get("refresh_token")) if parsed.get("refresh_token") is not None else None
+    )
+    client_id = _clean_optional(
+        str(parsed.get("client_id")) if parsed.get("client_id") is not None else None
+    )
+    client_secret = _clean_optional(
+        str(parsed.get("client_secret")) if parsed.get("client_secret") is not None else None
+    )
+    has_refresh_creds = bool(refresh_token and client_id and client_secret)
+    if not has_refresh_creds and not token:
+        raise ValueError(
+            "GoogleDrive__TokenJson must include refresh_token, client_id, and client_secret "
+            "(or a non-empty access token)."
+        )
+
+    expiry = _clean_optional(
+        str(parsed.get("expiry")) if parsed.get("expiry") is not None else None
+    )
+    return {
+        "token": token,
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "token_uri": token_uri,
+        "expiry": expiry,
+    }
 
 
 def _clean_optional(value: str | None) -> str | None:
@@ -255,26 +308,18 @@ class Settings(BaseModel):
     )
     mcp_allowed_hosts: list[str] = Field(default_factory=lambda: _env_csv("MCP_ALLOWED_HOSTS"))
     mcp_allowed_origins: list[str] = Field(default_factory=lambda: _env_csv("MCP_ALLOWED_ORIGINS"))
-    mcp_max_inline_download_bytes: int = Field(
-        default_factory=lambda: _env_int(
-            "MCP_MAX_INLINE_DOWNLOAD_BYTES", DEFAULT_MAX_INLINE_DOWNLOAD_BYTES
-        ),
-        ge=65_536,
-        le=15 * 1024 * 1024,
+    google_drive_token_json: str | None = Field(
+        default_factory=lambda: _env_str("GoogleDrive__TokenJson")
     )
-    mcp_remote_cache_max_files: int = Field(
-        default_factory=lambda: _env_int(
-            "MCP_REMOTE_CACHE_MAX_FILES", DEFAULT_REMOTE_CACHE_MAX_FILES
-        ),
-        ge=1,
-        le=500,
+    google_drive_folder_id: str | None = Field(
+        default_factory=lambda: _env_str("GoogleDrive__FolderId")
     )
-    mcp_remote_cache_max_bytes: int = Field(
+    google_drive_max_upload_bytes: int = Field(
         default_factory=lambda: _env_int(
-            "MCP_REMOTE_CACHE_MAX_BYTES", DEFAULT_REMOTE_CACHE_MAX_BYTES
+            "GOOGLE_DRIVE_MAX_UPLOAD_BYTES", DEFAULT_MAX_DRIVE_UPLOAD_BYTES
         ),
         ge=1024 * 1024,
-        le=1024 * 1024 * 1024,
+        le=250 * 1024 * 1024,
     )
 
     mcp_public_url: str | None = Field(default_factory=_default_public_url)
@@ -410,10 +455,9 @@ class Settings(BaseModel):
         if (
             normalized in _RESERVED_MCP_PATHS
             or normalized.startswith("/.well-known")
-            or normalized.startswith("/downloads/")
         ):
             raise ValueError(
-                f"MCP_PATH {normalized!r} is reserved for health probes, downloads, or OAuth endpoints."
+                f"MCP_PATH {normalized!r} is reserved for health probes or OAuth endpoints."
             )
         return normalized
 
@@ -430,6 +474,27 @@ class Settings(BaseModel):
     @classmethod
     def _normalize_optional_secret(cls, value: str | None) -> str | None:
         return _clean_optional(value)
+
+    @field_validator("google_drive_token_json")
+    @classmethod
+    def _validate_google_drive_token_json(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional(value)
+        if cleaned is None:
+            return None
+        parse_google_drive_token_json(cleaned)
+        return cleaned
+
+    @field_validator("google_drive_folder_id")
+    @classmethod
+    def _validate_google_drive_folder_id(cls, value: str | None) -> str | None:
+        cleaned = _clean_optional(value)
+        if cleaned is None:
+            return None
+        if not _DRIVE_FOLDER_ID_RE.fullmatch(cleaned):
+            raise ValueError(
+                "GoogleDrive__FolderId must be a valid Google Drive folder ID (alphanumeric, '-', or '_')."
+            )
+        return cleaned
 
     @field_validator("database_url")
     @classmethod
@@ -509,6 +574,11 @@ class Settings(BaseModel):
         return bool(self.google_client_id or self.google_client_secret)
 
     @property
+    def google_drive_enabled(self) -> bool:
+        """Return True when Google Drive remote download storage is configured."""
+        return bool(self.google_drive_token_json and self.google_drive_folder_id)
+
+    @property
     def effective_encryption_secret(self) -> str | None:
         """Return explicit CREDENTIAL_ENCRYPTION_KEY or fallback to MCP_OAUTH_SIGNING_SECRET."""
         return self.credential_encryption_key or self.mcp_oauth_signing_secret
@@ -517,6 +587,11 @@ class Settings(BaseModel):
         """Fail closed if HTTP transport lacks valid Bearer, OAuth, or database config."""
         if self.mcp_transport == "stdio":
             return
+
+        if bool(self.google_drive_token_json) != bool(self.google_drive_folder_id):
+            raise ValueError(
+                "GoogleDrive__TokenJson and GoogleDrive__FolderId must both be set together."
+            )
 
         if bool(self.mcp_oauth_client_id) != bool(self.mcp_oauth_client_secret):
             raise ValueError(

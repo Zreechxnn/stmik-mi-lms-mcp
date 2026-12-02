@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import contextvars
 import hashlib
-import mimetypes
-import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import quote, urlparse
+from urllib.parse import urlparse
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
@@ -38,10 +35,8 @@ from .config import (
     Settings,
     decode_base64_upload,
     extract_hostname,
-    sanitize_upload_filename,
     validate_upload_file,
 )
-from .crypto import SecretBox
 from .db import (
     AppDatabase,
     DatabaseRagStoreAdapter,
@@ -49,6 +44,7 @@ from .db import (
     PostgresCredentialProvider,
 )
 from .doc_reader import OcrMode, extract_document_text, paginate_extracted_text
+from .drive_storage import GoogleDriveClient
 from .embeddings import EmbeddingAndVisionClient
 from .lms_files import discover_class_documents
 from .rag import (
@@ -78,28 +74,8 @@ ProfileSection = Literal[
     "sekolah_asal",
 ]
 DownloadKind = Literal["auto", "materi", "rps", "tugas", "pengumuman"]
-DownloadDelivery = Literal["auto", "url", "base64", "resource", "both"]
 
 _MAX_CACHED_TOOLKITS = 128
-
-_active_request_origin_var: contextvars.ContextVar[str | None] = contextvars.ContextVar(
-    "active_request_origin", default=None
-)
-
-
-def get_active_request_origin() -> str | None:
-    """Return the validated HTTP origin of the active request, if any."""
-    return _active_request_origin_var.get()
-
-
-def set_active_request_origin(origin: str | None) -> contextvars.Token[str | None]:
-    """Bind a validated HTTP request origin to the active asyncio context."""
-    return _active_request_origin_var.set(origin)
-
-
-def reset_active_request_origin(token: contextvars.Token[str | None]) -> None:
-    """Restore the previous request origin binding."""
-    _active_request_origin_var.reset(token)
 
 
 def _user_download_subdir(base_dir: Path, user_id: int) -> Path:
@@ -121,7 +97,7 @@ class LmsToolkit:
         download_dir: Path | None = None,
         allowed_upload_dir: Path | None = None,
         remote_http_mode: bool = False,
-        secret_box: SecretBox | None = None,
+        drive_client: GoogleDriveClient | None = None,
         rag_store: RagStore | None = None,
     ) -> None:
         self.settings = settings or Settings()
@@ -132,7 +108,20 @@ class LmsToolkit:
         self.download_dir = download_dir or self.settings.download_dir
         self.allowed_upload_dir = allowed_upload_dir
         self.remote_http_mode = remote_http_mode
-        self.secret_box = secret_box
+        self._owns_drive_client = False
+        if drive_client is not None:
+            self.drive_client: GoogleDriveClient | None = drive_client
+        elif remote_http_mode and self.settings.google_drive_enabled:
+            assert self.settings.google_drive_token_json is not None
+            assert self.settings.google_drive_folder_id is not None
+            self.drive_client = GoogleDriveClient(
+                token_json=self.settings.google_drive_token_json,
+                root_folder_id=self.settings.google_drive_folder_id,
+                max_upload_bytes=self.settings.google_drive_max_upload_bytes,
+            )
+            self._owns_drive_client = True
+        else:
+            self.drive_client = None
 
         self.client = LmsClient(
             self.settings,
@@ -157,6 +146,8 @@ class LmsToolkit:
         await self.client.aclose()
         await self.siakad.aclose()
         await self.ai_client.aclose()
+        if self._owns_drive_client and self.drive_client is not None:
+            await self.drive_client.aclose()
 
     async def refresh_sessions(self) -> None:
         """Reload both LMS and SIAKAD sessions from persistent storage."""
@@ -597,108 +588,6 @@ class LmsToolkit:
             "surat_izin_ujian": permit_props.get("existingSurat") or [],
         }
 
-    def read_downloaded_file_bytes(self, filename: str) -> tuple[bytes, str]:
-        """Read bytes and MIME type of a file stored inside this toolkit's download_dir."""
-        try:
-            safe_name = sanitize_upload_filename(filename)
-        except ValueError as exc:
-            raise LmsValidationError(str(exc)) from exc
-        root = self.download_dir.resolve()
-        candidate = (root / safe_name).resolve()
-        if not candidate.is_relative_to(root) or not candidate.is_file():
-            raise LmsValidationError(f"File unduhan tidak ditemukan di workspace: {safe_name}")
-        guessed, _ = mimetypes.guess_type(candidate.name)
-        return candidate.read_bytes(), (guessed or "application/octet-stream")
-
-    def _build_download_resource_uri(
-        self,
-        *,
-        filename: str,
-        kind: str,
-        kelas_id: int | None = None,
-        sesi_number: int | None = None,
-    ) -> str:
-        """Build a stable lms:// MCP Resource URI when available, falling back to downloads/."""
-        if kelas_id is not None:
-            if kind == "rps":
-                return f"lms://kelas/{kelas_id}/rps"
-            if kind == "materi" and sesi_number is not None:
-                return f"lms://kelas/{kelas_id}/sesi/{sesi_number}/materi"
-            if kind == "tugas" and sesi_number is not None:
-                return f"lms://kelas/{kelas_id}/sesi/{sesi_number}/tugas"
-        if kind == "dhs":
-            return "lms://siakad/dhs"
-        return f"lms://downloads/{quote(filename)}"
-
-    def _validate_inline_size(self, file_bytes: int) -> None:
-        if file_bytes > self.settings.mcp_max_inline_download_bytes:
-            limit_mb = self.settings.mcp_max_inline_download_bytes / (1024 * 1024)
-            raise LmsValidationError(
-                f"Ukuran file ({file_bytes} bytes) melebihi batas payload inline LLM ({limit_mb:.1f} MiB). "
-                "Gunakan delivery='url' dan ambil melalui download_url."
-            )
-
-    def _decorate_remote_download(
-        self,
-        result: dict[str, Any],
-        *,
-        kind: str,
-        portal: str,
-        src: str | None = None,
-        semesters: Sequence[int] | None = None,
-        delivery: DownloadDelivery = "auto",
-        inline_bytes: bytes | None = None,
-    ) -> tuple[dict[str, Any], bytes | None]:
-        if delivery == "url" and not self.remote_http_mode:
-            raise LmsValidationError(
-                "Mode delivery='url' hanya tersedia pada server HTTP remote; gunakan 'auto', 'base64', atau 'resource'."
-            )
-
-        resolved_inline: bytes | None = inline_bytes
-        if delivery in {"base64", "resource", "both"}:
-            self._validate_inline_size(int(result["bytes"]))
-            if resolved_inline is None:
-                resolved_inline = Path(str(result["saved_path"])).read_bytes()
-
-        if not self.remote_http_mode:
-            payload = dict(result)
-            if delivery in {"base64", "both"} and resolved_inline is not None:
-                payload["file_base64"] = base64.b64encode(resolved_inline).decode("ascii")
-            return payload, resolved_inline
-
-        payload = {
-            "filename": result["filename"],
-            "bytes": result["bytes"],
-            "content_type": result["content_type"],
-        }
-        if self.secret_box is not None and self.user_id is not None:
-            token = self.secret_box.sign_download_token(
-                {
-                    "uid": self.user_id,
-                    "kind": kind,
-                    "portal": portal,
-                    "rel": result["filename"],
-                    "src": src,
-                    "sem": list(semesters) if semesters else None,
-                }
-            )
-            download_path = f"/downloads/{token}"
-            payload["download_path"] = download_path
-            base_origin = self.settings.mcp_public_url or get_active_request_origin()
-            if base_origin:
-                payload["download_url"] = f"{base_origin}{download_path}"
-            elif delivery in {"auto", "url"}:
-                payload["delivery_hint"] = (
-                    "download_url penuh tidak tersedia karena host/MCP_PUBLIC_URL belum dikonfigurasi; "
-                    "panggil ulang dengan delivery='base64' atau delivery='resource' untuk mengambil file langsung di LLM."
-                )
-        elif delivery == "url":
-            raise LmsValidationError("Signed download URL is unavailable on this server.")
-
-        if delivery in {"base64", "both"} and resolved_inline is not None:
-            payload["file_base64"] = base64.b64encode(resolved_inline).decode("ascii")
-        return payload, resolved_inline
-
     async def _resolve_portal_client(
         self,
         url_or_path: str,
@@ -784,73 +673,6 @@ class LmsToolkit:
         resolved_sesi = int(raw_sesi) if isinstance(raw_sesi, int) else sesi_number
         return str(chosen["url_or_path"]), source, hint, resolved_kind, resolved_sesi
 
-    async def download_file_for_tool(
-        self,
-        url_or_path: str | None = None,
-        filename: str | None = None,
-        source: Literal["auto", "lms", "siakad"] = "auto",
-        *,
-        kelas_id: int | None = None,
-        sesi_number: int | None = None,
-        kind: DownloadKind = "auto",
-        delivery: DownloadDelivery = "auto",
-    ) -> tuple[dict[str, Any], bytes | None, str]:
-        """Download or fetch a file for MCP tool delivery, bypassing disk for remote base64/resource."""
-        target_ref, resolved_source, fallback_hint, resolved_kind, resolved_sesi = (
-            await self._resolve_class_download_target(
-                url_or_path=url_or_path,
-                source=source,
-                kelas_id=kelas_id,
-                sesi_number=sesi_number,
-                kind=kind,
-            )
-        )
-        portal_name, portal_client = await self._resolve_portal_client(target_ref, resolved_source)
-
-        inline_bytes: bytes | None = None
-        if self.remote_http_mode and delivery in {"base64", "resource"}:
-            raw_bytes, resolved_name, content_type = await portal_client.fetch_download_bytes(
-                target_ref,
-                target_filename=filename,
-                fallback_filename=fallback_hint,
-            )
-            self._validate_inline_size(len(raw_bytes))
-            result = {
-                "filename": resolved_name,
-                "bytes": len(raw_bytes),
-                "content_type": content_type,
-            }
-            inline_bytes = raw_bytes
-        else:
-            result = await portal_client.download_file(
-                target_ref,
-                target_filename=filename,
-                fallback_filename=fallback_hint,
-                overwrite=self.remote_http_mode,
-                cache_max_files=(
-                    self.settings.mcp_remote_cache_max_files if self.remote_http_mode else None
-                ),
-                cache_max_bytes=(
-                    self.settings.mcp_remote_cache_max_bytes if self.remote_http_mode else None
-                ),
-            )
-
-        payload, resolved_inline = self._decorate_remote_download(
-            result,
-            kind="get",
-            portal=portal_name,
-            src=target_ref,
-            delivery=delivery,
-            inline_bytes=inline_bytes,
-        )
-        resource_uri = self._build_download_resource_uri(
-            filename=str(payload["filename"]),
-            kind=resolved_kind or kind,
-            kelas_id=kelas_id,
-            sesi_number=resolved_sesi,
-        )
-        return payload, resolved_inline, resource_uri
-
     async def download_file(
         self,
         url_or_path: str | None = None,
@@ -860,38 +682,45 @@ class LmsToolkit:
         kelas_id: int | None = None,
         sesi_number: int | None = None,
         kind: DownloadKind = "auto",
-        delivery: DownloadDelivery = "auto",
     ) -> dict[str, Any]:
         """Download material, RPS, assignment/announcement attachment, or SIAKAD file."""
-        payload, _, _ = await self.download_file_for_tool(
-            url_or_path=url_or_path,
-            filename=filename,
-            source=source,
-            kelas_id=kelas_id,
-            sesi_number=sesi_number,
-            kind=kind,
-            delivery=delivery,
+        target_ref, resolved_source, fallback_hint, _, _ = (
+            await self._resolve_class_download_target(
+                url_or_path=url_or_path,
+                source=source,
+                kelas_id=kelas_id,
+                sesi_number=sesi_number,
+                kind=kind,
+            )
         )
-        return payload
+        portal_name, portal_client = await self._resolve_portal_client(target_ref, resolved_source)
+        del portal_name
 
-    async def fetch_class_resource_bytes(
-        self,
-        *,
-        kelas_id: int,
-        sesi_number: int | None = None,
-        kind: Literal["materi", "rps", "tugas"],
-    ) -> tuple[bytes, str, str]:
-        """Fetch raw binary bytes, filename, and MIME type for an MCP class resource."""
-        target_ref, resolved_source, fallback_hint, _, _ = await self._resolve_class_download_target(
-            kelas_id=kelas_id,
-            sesi_number=sesi_number,
-            kind=kind,
-        )
-        _, portal_client = await self._resolve_portal_client(target_ref, resolved_source)
-        return await portal_client.fetch_download_bytes(
+        if not self.remote_http_mode:
+            return await portal_client.download_file(
+                target_ref,
+                target_filename=filename,
+                fallback_filename=fallback_hint,
+            )
+
+        if self.drive_client is None:
+            raise LmsValidationError(
+                "Penyimpanan Google Drive belum dikonfigurasi pada server HTTP ini "
+                "(atur GoogleDrive__TokenJson dan GoogleDrive__FolderId di environment)."
+            )
+
+        raw_bytes, resolved_name, content_type = await portal_client.fetch_download_bytes(
             target_ref,
-            max_bytes=self.settings.rag_max_file_bytes,
+            max_bytes=self.settings.google_drive_max_upload_bytes,
+            target_filename=filename,
             fallback_filename=fallback_hint,
+        )
+        return await self.drive_client.upload_file(
+            raw_bytes=raw_bytes,
+            filename=resolved_name,
+            content_type=content_type,
+            user_id=self.user_id,
+            oauth_email=self.oauth_email,
         )
 
     async def list_class_files(
@@ -1465,63 +1294,37 @@ class LmsToolkit:
             jenis_kartu=jenis_kartu,
         )
 
-    async def siakad_download_dhs_for_tool(
-        self,
-        *,
-        semesters: Sequence[int] | None = None,
-        filename: str | None = None,
-        delivery: DownloadDelivery = "auto",
-    ) -> tuple[dict[str, Any], bytes | None, str]:
-        """Download or fetch SIAKAD DHS report for MCP tool delivery."""
-        inline_bytes: bytes | None = None
-        if self.remote_http_mode and delivery in {"base64", "resource"}:
-            raw_bytes, resolved_name, content_type = await self.siakad.fetch_dhs_bytes(
-                semesters=semesters,
-                target_filename=filename,
-            )
-            self._validate_inline_size(len(raw_bytes))
-            result = {
-                "filename": resolved_name,
-                "bytes": len(raw_bytes),
-                "content_type": content_type,
-            }
-            inline_bytes = raw_bytes
-        else:
-            result = await self.siakad.download_dhs(
-                semesters=semesters,
-                filename=filename,
-                overwrite=self.remote_http_mode,
-                cache_max_files=(
-                    self.settings.mcp_remote_cache_max_files if self.remote_http_mode else None
-                ),
-                cache_max_bytes=(
-                    self.settings.mcp_remote_cache_max_bytes if self.remote_http_mode else None
-                ),
-            )
-        payload, resolved_inline = self._decorate_remote_download(
-            result,
-            kind="dhs",
-            portal="siakad",
-            semesters=semesters,
-            delivery=delivery,
-            inline_bytes=inline_bytes,
-        )
-        return payload, resolved_inline, "lms://siakad/dhs"
-
     async def siakad_download_dhs(
         self,
         *,
         semesters: Sequence[int] | None = None,
         filename: str | None = None,
-        delivery: DownloadDelivery = "auto",
     ) -> dict[str, Any]:
         """Download Daftar Hasil Studi (DHS) report from SIAKAD."""
-        payload, _, _ = await self.siakad_download_dhs_for_tool(
+        if not self.remote_http_mode:
+            return await self.siakad.download_dhs(
+                semesters=semesters,
+                filename=filename,
+            )
+
+        if self.drive_client is None:
+            raise LmsValidationError(
+                "Penyimpanan Google Drive belum dikonfigurasi pada server HTTP ini "
+                "(atur GoogleDrive__TokenJson dan GoogleDrive__FolderId di environment)."
+            )
+
+        raw_bytes, resolved_name, content_type = await self.siakad.fetch_dhs_bytes(
             semesters=semesters,
-            filename=filename,
-            delivery=delivery,
+            max_bytes=self.settings.google_drive_max_upload_bytes,
+            target_filename=filename,
         )
-        return payload
+        return await self.drive_client.upload_file(
+            raw_bytes=raw_bytes,
+            filename=resolved_name,
+            content_type=content_type,
+            user_id=self.user_id,
+            oauth_email=self.oauth_email,
+        )
 
     async def siakad_get_payment_form(self, tagihan_id: int) -> dict[str, Any]:
         """Fetch payment submission form options for an invoice on SIAKAD."""
@@ -1604,15 +1407,6 @@ class LmsToolkit:
 _APP_SETTINGS_TTL_SECONDS = 60.0
 
 
-def resolve_http_download_secret_box(settings: Settings) -> SecretBox:
-    """Build a SecretBox for signed /downloads/{token} URLs across HTTP workers."""
-    if settings.effective_encryption_secret:
-        return SecretBox(settings.effective_encryption_secret)
-    if settings.mcp_auth_token:
-        return SecretBox(f"stmik-mi-lms-mcp:dl-secret:{settings.mcp_auth_token}")
-    return SecretBox(secrets.token_urlsafe(32))
-
-
 class ToolkitManager:
     """Routes each MCP tool request to an isolated per-user or owner LmsToolkit."""
 
@@ -1621,16 +1415,22 @@ class ToolkitManager:
         settings: Settings | None = None,
         *,
         db: AppDatabase | None = None,
-        secret_box: SecretBox | None = None,
+        drive_client: GoogleDriveClient | None = None,
     ) -> None:
         self.settings = settings or Settings()
         self.db = db
-        if secret_box is not None:
-            self.secret_box: SecretBox | None = secret_box
-        elif self.settings.effective_encryption_secret or self.settings.mcp_transport != "stdio":
-            self.secret_box = resolve_http_download_secret_box(self.settings)
+        if drive_client is not None:
+            self.drive_client: GoogleDriveClient | None = drive_client
+        elif self.settings.google_drive_enabled:
+            assert self.settings.google_drive_token_json is not None
+            assert self.settings.google_drive_folder_id is not None
+            self.drive_client = GoogleDriveClient(
+                token_json=self.settings.google_drive_token_json,
+                root_folder_id=self.settings.google_drive_folder_id,
+                max_upload_bytes=self.settings.google_drive_max_upload_bytes,
+            )
         else:
-            self.secret_box = None
+            self.drive_client = None
 
         self._lock = asyncio.Lock()
         self._settings_lock = asyncio.Lock()
@@ -1670,7 +1470,7 @@ class ToolkitManager:
                 user_id=0,
                 remote_http_mode=remote_mode,
                 allowed_upload_dir=self.settings.download_dir if remote_mode else None,
-                secret_box=self.secret_box,
+                drive_client=self.drive_client if remote_mode else None,
             )
         return self._local_toolkit
 
@@ -1681,7 +1481,7 @@ class ToolkitManager:
                 user_id=0,
                 remote_http_mode=True,
                 allowed_upload_dir=self.settings.download_dir,
-                secret_box=self.secret_box,
+                drive_client=self.drive_client,
             )
         return self._static_toolkit
 
@@ -1736,7 +1536,7 @@ class ToolkitManager:
                 download_dir=user_dl_dir,
                 allowed_upload_dir=user_dl_dir if remote_http_mode else None,
                 remote_http_mode=remote_http_mode,
-                secret_box=self.secret_box,
+                drive_client=self.drive_client if remote_http_mode else None,
                 rag_store=DatabaseRagStoreAdapter(self.db, user.id),
             )
             self._user_toolkits[cache_key] = toolkit
@@ -1792,6 +1592,8 @@ class ToolkitManager:
                 self._static_toolkit = None
         for tk in toolkits:
             await tk.aclose()
+        if self.drive_client is not None:
+            await self.drive_client.aclose()
 
 
 _active_toolkit_manager_var: contextvars.ContextVar[ToolkitManager | None] = (

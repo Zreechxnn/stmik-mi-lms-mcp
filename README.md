@@ -20,9 +20,9 @@ Public, multi-tenant Model Context Protocol (MCP) server connecting Antigravity,
   - **23 LMS Tools**: `lms_auth_status`, `lms_login_google` (local `stdio` Mozilla Firefox SSO supporting `lms` / `siakad` / `both`), `lms_login_credentials`, `lms_logout` (with optional `forget_credentials=True`), `lms_get_dashboard`, `lms_get_weekly_schedule`, `lms_list_classes`, `lms_get_class_detail`, `lms_get_exam_detail`, `lms_get_exam_submission`, `lms_submit_exam_upload`, `lms_enter_exam_room`, `lms_save_exam_option`, `lms_save_exam_options`, `lms_submit_exam_room`, `lms_get_krs_history`, `lms_get_profile`, `lms_download_file`, `lms_submit_assignment`, `lms_submit_quiz`, `lms_post_forum`, `lms_record_attendance`, `lms_submit_exam_permit`.
   - **23 SIAKAD Tools**: `siakad_get_dashboard`, `siakad_get_grades`, `siakad_get_krs_history`, `siakad_get_krs_plan`, `siakad_get_schedule`, `siakad_get_bills`, `siakad_get_bill_detail`, `siakad_get_payment_history`, `siakad_get_exam_card_options`, `siakad_get_profile`, `siakad_get_research`, `siakad_update_profile` (all 9 biodata tabs), `siakad_upload_profile_photo`, `siakad_get_edom`, `siakad_submit_edom`, `siakad_submit_krs`, `siakad_get_research_form`, `siakad_submit_research`, `siakad_get_exam_card`, `siakad_download_dhs`, `siakad_get_payment_form`, `siakad_submit_payment`, `siakad_cancel_payment`.
   - **6 Lecturer Document Reader & Hybrid RAG Tools**: `lms_list_class_files`, `lms_read_document` (extracts `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.txt`/`.csv`/`.html` + optional Gemini/OpenAI Vision OCR for images/scanned PDFs), `lms_index_class_materials`, `lms_search_materials` (hybrid `pgvector` HNSW + PostgreSQL Indonesian FTS/`pg_trgm` with RRF, or SQLite FTS5 locally), `lms_list_indexed_materials`, `lms_delete_indexed_materials`.
-- **Remote File Security & Isolation**:
-  - Downloads are isolated per user (`LMS_DOWNLOAD_DIR/u_<hash>`) and exposed via short-lived AES-256-GCM signed `/downloads/{token}` URLs in remote HTTP mode.
-  - Arbitrary server filesystem `file_path` uploads are blocked in remote HTTP mode; all 6 upload tools accept `file_base64` + `file_name` for web clients (`stdio` continues to support local `file_path`).
+- **Remote File Security & Google Drive Persistence**:
+  - In remote HTTP mode, `lms_download_file` and `siakad_download_dhs` fetch files in memory (`0` disk writes inside the container) and upload/overwrite them inside an isolated per-user subfolder within `GoogleDrive__FolderId` using `GoogleDrive__TokenJson` (automatic OAuth2 token refresh), returning shareable `drive_url` / `drive_download_url` links so files persist across Docker/PaaS redeploys.
+  - Arbitrary server filesystem `file_path` uploads are blocked in remote HTTP mode; all 6 upload tools accept `file_base64` + `file_name` for web clients (`stdio` continues to save downloads locally in `LMS_DOWNLOAD_DIR` and support local `file_path`).
 
 ## Setup
 
@@ -47,6 +47,10 @@ Copy `.env.example` to `.env` and configure:
   - `MCP_OAUTH_PUBLIC_ACCESS=true`
   - `MCP_OAUTH_SIGNING_SECRET`: >=32-char random secret
   - Optional static OAuth credentials (`MCP_OAUTH_CLIENT_ID`, `MCP_OAUTH_CLIENT_SECRET`) and/or `MCP_AUTH_TOKEN`
+- **Google Drive Download Storage (Required for Remote HTTP Downloads)**:
+  - `GoogleDrive__TokenJson`: authorized Google Drive OAuth2 token JSON (`token`, `refresh_token`, `token_uri`, `client_id`, `client_secret`)
+  - `GoogleDrive__FolderId`: target Google Drive root folder ID (per-user subfolders are created inside automatically, overwriting same-named files and sharing each file as `anyone` reader)
+  - `GOOGLE_DRIVE_MAX_UPLOAD_BYTES`: optional max in-memory upload size in bytes (default `52428800` / 50 MiB)
 
 ### 2. Database Schema & Supabase Setup
 

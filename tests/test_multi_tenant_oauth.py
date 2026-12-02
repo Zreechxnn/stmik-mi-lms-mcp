@@ -54,6 +54,9 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "LMS_EMAIL",
         "LMS_PASSWORD",
         "SIAKAD_BASE_URL",
+        "GoogleDrive__TokenJson",
+        "GoogleDrive__FolderId",
+        "GOOGLE_DRIVE_MAX_UPLOAD_BYTES",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -132,6 +135,17 @@ async def test_lms_link_form_verification_retry_and_multi_user_isolation(
             mcp_oauth_client_secret="static-secret",
             download_dir=tmp_path / "downloads",
             database_url="postgresql://postgres:pw@localhost:5432/postgres",
+            google_drive_token_json=json.dumps(
+                {
+                    "token": "expired-drive-tok",
+                    "refresh_token": "1//mt-drive-refresh",
+                    "token_uri": GOOGLE_TOKEN_URL,
+                    "client_id": "drive-client-id",
+                    "client_secret": "drive-client-secret",
+                    "expiry": "2020-01-01T00:00:00Z",
+                }
+            ),
+            google_drive_folder_id="1MultiTenantRootFolder",
         )
         db = InMemoryDatabase(_SIGNING_SECRET)
         app = build_http_app(mcp, settings, db=db)
@@ -217,9 +231,13 @@ async def test_lms_link_form_verification_retry_and_multi_user_isolation(
             return_value=httpx.Response(200, json={"perwalian": {"status": "disetujui"}})
         )
 
-        mock.post(GOOGLE_TOKEN_URL).mock(
-            return_value=httpx.Response(200, json={"access_token": "g-tok"})
-        )
+        def _oauth_or_drive_token(request: httpx.Request) -> httpx.Response:
+            body = request.content.decode("utf-8")
+            if "grant_type=refresh_token" in body:
+                return httpx.Response(200, json={"access_token": "drive-access-tok", "expires_in": 3600})
+            return httpx.Response(200, json={"access_token": "g-tok"})
+
+        mock.post(GOOGLE_TOKEN_URL).mock(side_effect=_oauth_or_drive_token)
 
         with TestClient(app) as client:
             # --- ALICE: Google OAuth (@gmail.com) -> /oauth/lms-link (edit lms_email to @stmik-mi.ac.id) ---
@@ -404,48 +422,97 @@ async def test_lms_link_form_verification_retry_and_multi_user_isolation(
             assert ok_b64["structuredContent"]["flash"]["success"] == "Uploaded B64"
             assert b"tugas_alice.pdf" in assign_route.calls[0].request.content
 
-            # Per-user isolated download + signed /downloads/{token} delivery
+            # Per-user isolated Google Drive subfolder downloads (zero local disk write, no /downloads route)
+            drive_folders: dict[str, str] = {}
+            drive_files: dict[str, dict] = {}
+            drive_pending: dict[str, dict] = {}
+            drive_seq = 0
+
+            def _mt_drive_list(request: httpx.Request) -> httpx.Response:
+                q = request.url.params.get("q", "")
+                if "mimeType = 'application/vnd.google-apps.folder'" in q:
+                    for fname, fid in drive_folders.items():
+                        if f"name = '{fname}'" in q:
+                            return httpx.Response(200, json={"files": [{"id": fid, "name": fname}]})
+                    return httpx.Response(200, json={"files": []})
+                matches = [
+                    f
+                    for f in drive_files.values()
+                    if f"'{f['parent']}' in parents" in q and f"name = '{f['name']}'" in q
+                ]
+                return httpx.Response(200, json={"files": matches[:1]})
+
+            def _mt_drive_create_folder(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content.decode("utf-8"))
+                fid = f"mt-folder-{len(drive_folders) + 1}"
+                drive_folders[body["name"]] = fid
+                return httpx.Response(200, json={"id": fid, "name": body["name"]})
+
+            def _mt_drive_upload_init(request: httpx.Request) -> httpx.Response:
+                nonlocal drive_seq
+                drive_seq += 1
+                sid = f"mt-up-{drive_seq}"
+                meta = json.loads(request.content.decode("utf-8"))
+                file_id = f"mt-file-{drive_seq}"
+                drive_pending[sid] = {
+                    "id": file_id,
+                    "name": meta["name"],
+                    "mimeType": meta["mimeType"],
+                    "parent": meta["parents"][0],
+                }
+                return httpx.Response(
+                    200,
+                    headers={"Location": f"https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id={sid}"},
+                )
+
+            def _mt_drive_upload_put(request: httpx.Request) -> httpx.Response:
+                sid = request.url.params["upload_id"]
+                p = drive_pending.pop(sid)
+                fid = p["id"]
+                rec = {
+                    "id": fid,
+                    "name": p["name"],
+                    "mimeType": p["mimeType"],
+                    "parent": p["parent"],
+                    "webViewLink": f"https://drive.google.com/file/d/{fid}/view",
+                    "webContentLink": f"https://drive.google.com/uc?id={fid}&export=download",
+                }
+                drive_files[fid] = rec
+                return httpx.Response(200, json=rec)
+
+            def _mt_drive_perm(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(200, json={"id": "anyoneWithLink", "type": "anyone", "role": "reader"})
+
+            mock.get("https://www.googleapis.com/drive/v3/files").mock(side_effect=_mt_drive_list)
+            mock.post("https://www.googleapis.com/drive/v3/files").mock(side_effect=_mt_drive_create_folder)
+            mock.post("https://www.googleapis.com/upload/drive/v3/files").mock(side_effect=_mt_drive_upload_init)
+            mock.put("https://www.googleapis.com/upload/drive/v3/files").mock(side_effect=_mt_drive_upload_put)
+            mock.post(path__regex=r"^/drive/v3/files/mt-file-\d+/permissions$").mock(
+                side_effect=_mt_drive_perm
+            )
+
             mock.get("https://lms.stmik-mi.ac.id/materi/10").mock(
                 return_value=httpx.Response(
                     200,
                     headers={"Content-Type": "application/pdf"},
-                    content=b"%PDF-1.4\nalice-only-doc",
+                    content=b"%PDF-1.4\nmateri-doc",
                 )
             )
-            dl_res = _call_mcp_tool(client, tok_a, "lms_download_file", {"url_or_path": "/materi/10"})
-            dl_data = dl_res["structuredContent"]
-            assert "saved_path" not in dl_data
-            assert dl_data["download_url"].startswith("https://lms-mcp.example.com/downloads/")
-            dl_path = urlparse(dl_data["download_url"]).path
-            fetched = client.get(dl_path)
-            assert fetched.status_code == 200
-            assert fetched.content == b"%PDF-1.4\nalice-only-doc"
-            assert "attachment" in fetched.headers["content-disposition"]
+            dl_alice = _call_mcp_tool(client, tok_a, "lms_download_file", {"url_or_path": "/materi/10"})
+            dl_alice_data = dl_alice["structuredContent"]
+            assert dl_alice_data["storage"] == "google_drive"
+            assert "saved_path" not in dl_alice_data
+            assert "download_url" not in dl_alice_data
+            assert dl_alice_data["drive_url"].startswith("https://drive.google.com/file/d/")
 
-            # Direct LLM delivery="both" + per-user resource isolation
-            dl_both = _call_mcp_tool(
-                client,
-                tok_a,
-                "lms_download_file",
-                {"url_or_path": "/materi/10", "delivery": "both"},
-            )
-            assert base64.b64decode(dl_both["structuredContent"]["file_base64"]) == b"%PDF-1.4\nalice-only-doc"
-            assert dl_both["content"][1]["type"] == "resource"
-
-            bob_read_alice_res = client.post(
-                "/mcp",
-                headers={**_MCP_HEADERS, "Authorization": f"Bearer {tok_b}"},
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 99,
-                    "method": "resources/read",
-                    "params": {"uri": f"lms://downloads/{dl_data['filename']}"},
-                },
-            )
-            bob_res_payload = _extract_jsonrpc_payload(
-                bob_read_alice_res.text, bob_read_alice_res.headers.get("content-type", "")
-            )
-            assert "error" in bob_res_payload or bob_res_payload.get("result", {}).get("isError") is True
+            dl_bob = _call_mcp_tool(client, tok_b, "lms_download_file", {"url_or_path": "/materi/10"})
+            dl_bob_data = dl_bob["structuredContent"]
+            assert dl_bob_data["storage"] == "google_drive"
+            assert dl_alice_data["drive_folder_id"] != dl_bob_data["drive_folder_id"]
+            assert dl_alice_data["drive_file_id"] != dl_bob_data["drive_file_id"]
+            assert any(name.endswith("_alice@gmail.com") for name in drive_folders)
+            assert any(name.endswith("_bob@stmik-mi.ac.id") for name in drive_folders)
+            assert not (tmp_path / "downloads").exists()
 
             # Bob logging out with forget_credentials=True clears only Bob, leaving Alice untouched
             mock.post("https://lms.stmik-mi.ac.id/logout").mock(return_value=httpx.Response(204))

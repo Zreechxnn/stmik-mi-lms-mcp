@@ -4,25 +4,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import json
-import mimetypes
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
-from urllib.parse import unquote
 
 import uvicorn
 from mcp.server.mcpserver import MCPServer
-from mcp.types import (
-    BlobResourceContents,
-    CallToolResult,
-    EmbeddedResource,
-    ResourceLink,
-    TextContent,
-    ToolAnnotations,
-)
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import Field
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -33,14 +24,15 @@ from .client import (
     EdomSpecialAnswerItem,
     ExamOptionAnswer,
     KrsCourseItem,
+    LmsError,
     PaymentAllocationItem,
 )
 from .config import Settings
 from .db import PostgresDatabase
 from .doc_reader import OcrMode
+from .drive_storage import GoogleDriveError
 from .rag import RagSourceKind, SearchMode
 from .toolkit import (
-    DownloadDelivery,
     DownloadKind,
     LmsToolkit,
     ProfileSection,
@@ -401,57 +393,6 @@ async def lms_get_profile() -> dict[str, Any]:
     return await (await _resolve_toolkit()).get_profile()
 
 
-def _build_download_tool_result(
-    payload: dict[str, Any],
-    *,
-    delivery: DownloadDelivery,
-    raw_bytes: bytes | None,
-    resource_uri: str,
-) -> CallToolResult:
-    """Format download metadata as CallToolResult with ResourceLink or EmbeddedResource."""
-    text_payload = (
-        {k: v for k, v in payload.items() if k != "file_base64"}
-        if delivery == "resource"
-        else payload
-    )
-    content: list[TextContent | EmbeddedResource | ResourceLink] = [
-        TextContent(type="text", text=json.dumps(text_payload))
-    ]
-    filename = str(payload["filename"])
-    raw_ct = str(payload.get("content_type") or "").split(";")[0].strip()
-    guessed_ct, _ = mimetypes.guess_type(filename)
-    content_type = (
-        guessed_ct
-        if (not raw_ct or raw_ct == "application/octet-stream") and guessed_ct
-        else (raw_ct or "application/octet-stream")
-    )
-
-    if delivery in {"resource", "both"} and raw_bytes is not None:
-        encoded = base64.b64encode(raw_bytes).decode("ascii")
-        content.append(
-            EmbeddedResource(
-                type="resource",
-                resource=BlobResourceContents(
-                    uri=resource_uri,
-                    mimeType=content_type,
-                    blob=encoded,
-                ),
-            )
-        )
-    elif delivery in {"auto", "url"}:
-        content.append(
-            ResourceLink(
-                type="resource_link",
-                uri=resource_uri,
-                name=filename,
-                mimeType=content_type,
-                size=int(payload["bytes"]),
-                description="Direct MCP binary resource for this document.",
-            )
-        )
-    return CallToolResult(content=content, structuredContent=payload)
-
-
 @mcp.tool(annotations=_NON_IDEMPOTENT_WRITE_TOOL)
 async def lms_download_file(
     url_or_path: Annotated[
@@ -462,7 +403,7 @@ async def lms_download_file(
     ] = None,
     filename: Annotated[
         str | None,
-        Field(description="Optional local filename override inside your download workspace."),
+        Field(description="Optional target filename override (saved to your Google Drive folder in HTTP mode or LMS_DOWNLOAD_DIR in stdio)."),
     ] = None,
     source: Annotated[
         Literal["auto", "lms", "siakad"],
@@ -480,30 +421,19 @@ async def lms_download_file(
         DownloadKind,
         Field(description="File category when resolving via kelas_id: 'auto', 'materi', 'rps', 'tugas', or 'pengumuman'."),
     ] = "auto",
-    delivery: Annotated[
-        DownloadDelivery,
-        Field(
-            description="Delivery format: 'auto' (signed download_url + ResourceLink in HTTP mode, saved_path in stdio), 'url', 'base64' (inline file_base64 JSON), 'resource' (MCP EmbeddedResource binary blob), or 'both'."
-        ),
-    ] = "auto",
-) -> CallToolResult:
-    """Download LMS or SIAKAD materials, RPS, attachments, or documents for direct LLM or user delivery."""
-    toolkit = await _resolve_toolkit()
-    payload, raw_bytes, resource_uri = await toolkit.download_file_for_tool(
-        url_or_path=url_or_path,
-        filename=filename,
-        source=source,
-        kelas_id=kelas_id,
-        sesi_number=sesi_number,
-        kind=kind,
-        delivery=delivery,
-    )
-    return _build_download_tool_result(
-        payload,
-        delivery=delivery,
-        raw_bytes=raw_bytes,
-        resource_uri=resource_uri,
-    )
+) -> dict[str, Any]:
+    """Download LMS or SIAKAD materials, RPS, attachments, or documents (saved to Google Drive in HTTP mode, local disk in stdio)."""
+    try:
+        return await (await _resolve_toolkit()).download_file(
+            url_or_path=url_or_path,
+            filename=filename,
+            source=source,
+            kelas_id=kelas_id,
+            sesi_number=sesi_number,
+            kind=kind,
+        )
+    except (LmsError, GoogleDriveError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)
@@ -876,28 +806,17 @@ async def siakad_download_dhs(
     ] = None,
     filename: Annotated[
         str | None,
-        Field(description="Optional local filename override inside your download workspace."),
+        Field(description="Optional target filename override (saved to your Google Drive folder in HTTP mode or LMS_DOWNLOAD_DIR in stdio)."),
     ] = None,
-    delivery: Annotated[
-        DownloadDelivery,
-        Field(
-            description="Delivery format: 'auto' (signed download_url in HTTP mode, saved_path in stdio), 'url', 'base64', 'resource' (MCP EmbeddedResource), or 'both'."
-        ),
-    ] = "auto",
-) -> CallToolResult:
-    """Download student Daftar Hasil Studi (DHS) report from SIAKAD (POST /admin/laporan/khs/download_dhs)."""
-    toolkit = await _resolve_toolkit()
-    payload, raw_bytes, resource_uri = await toolkit.siakad_download_dhs_for_tool(
-        semesters=semesters,
-        filename=filename,
-        delivery=delivery,
-    )
-    return _build_download_tool_result(
-        payload,
-        delivery=delivery,
-        raw_bytes=raw_bytes,
-        resource_uri=resource_uri,
-    )
+) -> dict[str, Any]:
+    """Download student Daftar Hasil Studi (DHS) report from SIAKAD (saved to Google Drive in HTTP mode, local disk in stdio)."""
+    try:
+        return await (await _resolve_toolkit()).siakad_download_dhs(
+            semesters=semesters,
+            filename=filename,
+        )
+    except (LmsError, GoogleDriveError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(annotations=_READ_ONLY_TOOL)
@@ -1190,59 +1109,6 @@ async def lms_delete_indexed_materials(
         clear_all=clear_all,
         confirm_delete=confirm_delete,
     )
-
-
-async def _read_class_resource_bytes(
-    kelas_id: str,
-    *,
-    sesi_number: str | None = None,
-    kind: Literal["materi", "rps", "tugas"],
-) -> bytes:
-    if not kelas_id.isdigit() or int(kelas_id) <= 0:
-        raise ValueError("kelas_id must be a positive integer.")
-    parsed_sesi: int | None = None
-    if sesi_number is not None:
-        if not sesi_number.isdigit() or not (1 <= int(sesi_number) <= 32):
-            raise ValueError("sesi_number must be an integer between 1 and 32.")
-        parsed_sesi = int(sesi_number)
-    raw_bytes, _, _ = await (await _resolve_toolkit()).fetch_class_resource_bytes(
-        kelas_id=int(kelas_id),
-        sesi_number=parsed_sesi,
-        kind=kind,
-    )
-    return raw_bytes
-
-
-@mcp.resource("lms://kelas/{kelas_id}/rps", mime_type="application/pdf")
-async def read_class_rps_resource(kelas_id: str) -> bytes:
-    """Read a class's RPS document directly as an MCP binary resource."""
-    return await _read_class_resource_bytes(kelas_id, kind="rps")
-
-
-@mcp.resource("lms://kelas/{kelas_id}/sesi/{sesi_number}/materi", mime_type="application/octet-stream")
-async def read_session_materi_resource(kelas_id: str, sesi_number: str) -> bytes:
-    """Read a meeting session's lecture material directly as an MCP binary resource."""
-    return await _read_class_resource_bytes(kelas_id, sesi_number=sesi_number, kind="materi")
-
-
-@mcp.resource("lms://kelas/{kelas_id}/sesi/{sesi_number}/tugas", mime_type="application/octet-stream")
-async def read_session_tugas_resource(kelas_id: str, sesi_number: str) -> bytes:
-    """Read a meeting session's assignment attachment directly as an MCP binary resource."""
-    return await _read_class_resource_bytes(kelas_id, sesi_number=sesi_number, kind="tugas")
-
-
-@mcp.resource("lms://siakad/dhs", mime_type="application/pdf")
-async def read_siakad_dhs_resource() -> bytes:
-    """Read the authenticated student's SIAKAD DHS PDF directly as an MCP binary resource."""
-    raw_bytes, _, _ = await (await _resolve_toolkit()).siakad.fetch_dhs_bytes()
-    return raw_bytes
-
-
-@mcp.resource("lms://downloads/{filename}", mime_type="application/octet-stream")
-async def read_downloaded_file_resource(filename: str) -> bytes:
-    """Read a previously downloaded file from the current user's isolated workspace."""
-    raw_bytes, _ = (await _resolve_toolkit()).read_downloaded_file_bytes(unquote(filename))
-    return raw_bytes
 
 
 @mcp.custom_route("/", methods=["GET"])
