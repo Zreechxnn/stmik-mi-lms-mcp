@@ -38,7 +38,7 @@ from .session_store import (
     AsyncSessionStore,
     CredentialProvider,
     FileAsyncSessionStore,
-    LocalCredentialProvider,
+    InMemoryCredentialProvider,
     SessionData,
     SessionStore,
 )
@@ -226,7 +226,7 @@ class _BaseInertiaClient:
         self.base_url = base_url.rstrip("/")
         self.origin_key = origin_key
         self.service_label = service_label
-        self.credentials: CredentialProvider = credentials or LocalCredentialProvider(settings)
+        self.credentials: CredentialProvider = credentials or InMemoryCredentialProvider()
         self.download_dir = download_dir or settings.download_dir
         self.allowed_upload_dir = allowed_upload_dir
 
@@ -254,11 +254,10 @@ class _BaseInertiaClient:
         return extract_hostname(self.base_url)
 
     def has_session_or_credentials(self) -> bool:
-        """Return True if cached cookies or local env credentials exist for this origin."""
-        return bool(self._session.cookies) or bool(
-            isinstance(self.credentials, LocalCredentialProvider)
-            and self.settings.email
-            and self.settings.password
+        """Return True if cached cookies or in-memory credentials exist for this origin."""
+        return bool(self._session.cookies) or (
+            isinstance(self.credentials, InMemoryCredentialProvider)
+            and self.credentials.has_credentials_sync()
         )
 
     async def async_has_session_or_credentials(self) -> bool:

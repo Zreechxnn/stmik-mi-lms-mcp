@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
@@ -57,7 +58,7 @@ from .rag import (
 from .session_store import (
     AsyncSessionStore,
     CredentialProvider,
-    LocalCredentialProvider,
+    InMemoryCredentialProvider,
     SessionStore,
 )
 
@@ -100,9 +101,7 @@ class LmsToolkit:
     ) -> None:
         self.settings = settings or Settings()
         self.store: Any = store or SessionStore(self.settings.session_path)
-        self.credentials: CredentialProvider = credentials or LocalCredentialProvider(
-            self.settings
-        )
+        self.credentials: CredentialProvider = credentials or InMemoryCredentialProvider()
         self.user_id = user_id
         self.oauth_email = oauth_email
         self.download_dir = download_dir or self.settings.download_dir
@@ -138,6 +137,11 @@ class LmsToolkit:
         """Reload both LMS and SIAKAD sessions from persistent storage."""
         await self.client.ensure_session_loaded(force_refresh=True)
         await self.siakad.ensure_session_loaded(force_refresh=True)
+
+    def sync_runtime_urls(self) -> None:
+        """Propagate refreshed DB app_settings URLs to LMS/SIAKAD HTTP clients."""
+        self.client.base_url = self.settings.base_url.rstrip("/")
+        self.siakad.base_url = self.settings.siakad_base_url.rstrip("/")
 
     async def _siakad_auth_summary(self) -> dict[str, Any]:
         if not await self.siakad.async_has_session_or_credentials():
@@ -1299,8 +1303,11 @@ class LmsToolkit:
         return {"cancelled": True, "payment_id": payment_id, **result}
 
 
+_APP_SETTINGS_TTL_SECONDS = 60.0
+
+
 class ToolkitManager:
-    """Routes each MCP tool request to an isolated per-user or local LmsToolkit."""
+    """Routes each MCP tool request to an isolated per-user or owner LmsToolkit."""
 
     def __init__(
         self,
@@ -1319,9 +1326,34 @@ class ToolkitManager:
             self.secret_box = None
 
         self._lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
+        self._last_settings_sync: float = 0.0
         self._local_toolkit: LmsToolkit | None = None
         self._static_toolkit: LmsToolkit | None = None
-        self._user_toolkits: OrderedDict[int, LmsToolkit] = OrderedDict()
+        self._owner_user_id: int | None = None
+        self._user_toolkits: OrderedDict[tuple[int, bool], LmsToolkit] = OrderedDict()
+
+    async def sync_app_settings(self, *, force: bool = False) -> None:
+        """Load runtime portal and RAG settings from PostgreSQL mcp_app_settings with TTL cache."""
+        if self.db is None:
+            return
+        now = time.monotonic()
+        if not force and (now - self._last_settings_sync) < _APP_SETTINGS_TTL_SECONDS:
+            return
+        async with self._settings_lock:
+            now = time.monotonic()
+            if not force and (now - self._last_settings_sync) < _APP_SETTINGS_TTL_SECONDS:
+                return
+            db_values = await self.db.load_app_settings()
+            if db_values:
+                self.settings.apply_db_app_settings(db_values)
+            self._last_settings_sync = time.monotonic()
+            for tk in self._user_toolkits.values():
+                tk.sync_runtime_urls()
+            if self._local_toolkit is not None:
+                self._local_toolkit.sync_runtime_urls()
+            if self._static_toolkit is not None:
+                self._static_toolkit.sync_runtime_urls()
 
     def _get_local_toolkit(self) -> LmsToolkit:
         if self._local_toolkit is None:
@@ -1342,20 +1374,36 @@ class ToolkitManager:
             )
         return self._static_toolkit
 
-    async def get_toolkit_for_user_id(self, user_id: int) -> LmsToolkit:
+    async def _get_owner_toolkit(self, *, remote_mode: bool) -> LmsToolkit:
+        if self.db is None:
+            return self._get_static_toolkit() if remote_mode else self._get_local_toolkit()
+        if self._owner_user_id is None:
+            owner = await self.db.get_or_create_owner_user()
+            self._owner_user_id = owner.id
+        return await self.get_toolkit_for_user_id(
+            self._owner_user_id,
+            remote_http_mode=remote_mode,
+        )
+
+    async def get_toolkit_for_user_id(
+        self, user_id: int, *, remote_http_mode: bool = True
+    ) -> LmsToolkit:
         """Resolve or create an isolated LmsToolkit strictly bound to user_id."""
         if self.db is None:
             raise RuntimeError("Database backend is not initialized for multi-user mode.")
 
+        await self.sync_app_settings()
         user = await self.db.get_user_by_id(user_id)
         if user is None:
-            raise PermissionError("Authenticated OAuth user not found.")
+            raise PermissionError("Authenticated user not found.")
 
         evicted: LmsToolkit | None = None
+        cache_key = (user.id, remote_http_mode)
         async with self._lock:
-            cached = self._user_toolkits.get(user.id)
+            cached = self._user_toolkits.get(cache_key)
             if cached is not None:
-                self._user_toolkits.move_to_end(user.id)
+                self._user_toolkits.move_to_end(cache_key)
+                cached.sync_runtime_urls()
                 if self.settings.mcp_stateless_http:
                     await cached.refresh_sessions()
                 return cached
@@ -1367,17 +1415,18 @@ class ToolkitManager:
                 credentials=PostgresCredentialProvider(
                     self.db,
                     user.id,
-                    fallback_email=user.oauth_email,
+                    fallback_email=user.lms_email
+                    or (None if user.oauth_email == "owner@local.mcp" else user.oauth_email),
                 ),
                 user_id=user.id,
                 oauth_email=user.oauth_email,
                 download_dir=user_dl_dir,
-                allowed_upload_dir=user_dl_dir,
-                remote_http_mode=True,
+                allowed_upload_dir=user_dl_dir if remote_http_mode else None,
+                remote_http_mode=remote_http_mode,
                 secret_box=self.secret_box,
                 rag_store=DatabaseRagStoreAdapter(self.db, user.id),
             )
-            self._user_toolkits[user.id] = toolkit
+            self._user_toolkits[cache_key] = toolkit
             if len(self._user_toolkits) > _MAX_CACHED_TOOLKITS:
                 _, evicted = self._user_toolkits.popitem(last=False)
 
@@ -1387,13 +1436,15 @@ class ToolkitManager:
 
     async def get_toolkit_for_token(self, token: AccessToken | None) -> LmsToolkit:
         """Resolve the isolated LmsToolkit for the current MCP request's AccessToken."""
+        await self.sync_app_settings()
         if token is None:
             if self.settings.mcp_transport == "stdio" or self.settings.mcp_allow_unauthenticated:
-                return self._get_local_toolkit()
+                remote_mode = self.settings.mcp_transport != "stdio"
+                return await self._get_owner_toolkit(remote_mode=remote_mode)
             raise PermissionError("Authentication required for HTTP MCP requests.")
 
         if token.subject == "static-bearer":
-            return self._get_static_toolkit()
+            return await self._get_owner_toolkit(remote_mode=True)
 
         if self.db is None:
             raise RuntimeError("Database backend is required for OAuth users.")

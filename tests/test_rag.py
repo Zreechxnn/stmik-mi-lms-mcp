@@ -158,8 +158,6 @@ def _make_toolkit(
     base_kwargs: dict[str, Any] = {
         "base_url": "https://lms.stmik-mi.ac.id",
         "siakad_base_url": "https://siakadmi.stmik-mi.ac.id",
-        "email": None,
-        "password": None,
         "session_path": tmp_path / "session.json",
         "download_dir": tmp_path / "downloads",
         **(settings_kwargs or {}),

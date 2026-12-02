@@ -13,7 +13,7 @@ import respx
 from stmik_mi_lms_mcp.client import LmsClient, LmsValidationError, SiakadClient
 from stmik_mi_lms_mcp.config import Settings
 from stmik_mi_lms_mcp.server import LmsToolkit, mcp
-from stmik_mi_lms_mcp.session_store import OriginSession, SessionData, SessionStore
+from stmik_mi_lms_mcp.session_store import InMemoryCredentialProvider, OriginSession, SessionData, SessionStore
 
 
 def _make_html_page(component: str, props: dict, version: str = "v-siakad-1") -> str:
@@ -24,17 +24,21 @@ def _make_html_page(component: str, props: dict, version: str = "v-siakad-1") ->
     return f'<html><body><div id="app" data-page="{payload}"></div></body></html>'
 
 
-def _make_toolkit(tmp_path: Path, **overrides: object) -> LmsToolkit:
+def _make_toolkit(
+    tmp_path: Path,
+    *,
+    email: str | None = None,
+    password: str | None = None,
+    **overrides: object,
+) -> LmsToolkit:
     defaults: dict[str, object] = {
         "base_url": "https://lms.example.test",
         "siakad_base_url": "https://siakad.example.test",
-        "email": None,
-        "password": None,
         "session_path": tmp_path / "session.json",
         "download_dir": tmp_path / "downloads",
     }
     defaults.update(overrides)
-    tk = LmsToolkit(Settings(**defaults))
+    tk = LmsToolkit(Settings(**defaults), credentials=InMemoryCredentialProvider(email, password))
     tk.store.save(
         SessionData(
             cookies={"XSRF-TOKEN": "lms-tok", "lms_mi_session": "lms-sess"},
@@ -95,8 +99,6 @@ async def test_siakad_login_and_session_isolation_from_lms(tmp_path: Path) -> No
         siakad_base_url="https://siakad.example.test",
         session_path=tmp_path / "session.json",
         download_dir=tmp_path / "downloads",
-        email="mhs@example.test",
-        password="secret",
     )
     store = SessionStore(settings.session_path)
     store.save(
@@ -105,9 +107,10 @@ async def test_siakad_login_and_session_isolation_from_lms(tmp_path: Path) -> No
             inertia_version="lms-v1",
         )
     )
+    creds = InMemoryCredentialProvider("mhs@example.test", "secret")
 
-    lms = LmsClient(settings, store)
-    siakad = SiakadClient(settings, store)
+    lms = LmsClient(settings, store, credentials=creds)
+    siakad = SiakadClient(settings, store, credentials=creds)
 
     respx.get("https://siakad.example.test/sanctum/csrf-cookie").mock(
         return_value=httpx.Response(
@@ -571,9 +574,8 @@ async def test_login_credentials_both_and_bill_detail_403_graceful(tmp_path: Pat
             siakad_base_url="https://siakad.example.test",
             session_path=tmp_path / "session.json",
             download_dir=tmp_path / "downloads",
-            email="mhs@example.test",
-            password="secret",
-        )
+        ),
+        credentials=InMemoryCredentialProvider("mhs@example.test", "secret"),
     )
 
     for base, sess_cookie, ver in (

@@ -13,8 +13,6 @@ from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
-from .config import Settings
-
 
 class OriginSession(BaseModel):
     """Serialized cookie jar and Inertia asset version for a secondary origin."""
@@ -195,24 +193,28 @@ class CredentialProvider(Protocol):
     async def clear_credentials(self) -> None: ...
 
 
-class LocalCredentialProvider:
-    """Credential provider backed by local .env LMS_EMAIL/LMS_PASSWORD (stdio/owner only)."""
+class InMemoryCredentialProvider:
+    """In-memory CredentialProvider for explicit credentials and tests (never reads .env)."""
 
-    def __init__(self, settings: Settings) -> None:
-        self._settings = settings
+    def __init__(self, email: str | None = None, password: str | None = None) -> None:
+        self._email = email.strip().lower() if email and email.strip() else None
+        self._password = password or None
+
+    def has_credentials_sync(self) -> bool:
+        return bool(self._email and self._password)
 
     async def default_email(self) -> str | None:
-        return self._settings.email
+        return self._email
 
     async def has_credentials(self) -> bool:
-        return bool(self._settings.email and self._settings.password)
+        return bool(self._email and self._password)
 
     async def get_credentials(self) -> tuple[str | None, str | None]:
-        return self._settings.email, self._settings.password
+        return self._email, self._password
 
     async def save_credentials(self, email: str, password: str) -> None:
-        # Local stdio mode does not mutate .env on disk.
-        return None
+        self._email = email.strip().lower() if email and email.strip() else None
+        self._password = password or None
 
     async def clear_credentials(self) -> None:
-        return None
+        self._password = None

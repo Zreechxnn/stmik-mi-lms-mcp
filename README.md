@@ -30,20 +30,31 @@ Public, multi-tenant Model Context Protocol (MCP) server connecting Antigravity,
 
 Copy `.env.example` to `.env` and configure:
 
-- **PostgreSQL (Required when OAuth is enabled)**:
+- **Database (Required for persistence, credentials, and app settings)**:
   - `DATABASE_URL`: PostgreSQL connection string (e.g. Supabase pooler `postgresql://postgres.<ref>:<password>@aws-0-ap-northeast-1.pooler.supabase.com:5432/postgres`)
   - `DATABASE_SSL_MODE=require`
   - `CREDENTIAL_ENCRYPTION_KEY`: optional >=32-char secret (falls back to HKDF-derived key from `MCP_OAUTH_SIGNING_SECRET`)
+- **Application Settings & LMS Credentials (Stored in PostgreSQL, NOT `.env`)**:
+  - Portal URLs (`lms_base_url`, `siakad_base_url`, `lms_allowed_domains`), RAG/OCR parameters, and optional encrypted AI keys (`gemini_api_key`, `openai_api_key`) are stored in `mcp_app_settings` and loaded dynamically at runtime.
+  - LMS/SIAKAD emails & passwords and session cookies live encrypted in `mcp_users` (`owner@local.mcp` for `stdio` / `static-bearer` when `DATABASE_URL` is configured, or per-Google-user in OAuth mode).
+  - Manage schema and settings via CLI:
+    - `uv run stmik-mi-lms-mcp db-sync-schema`
+    - `uv run stmik-mi-lms-mcp db-list-settings`
+    - `uv run stmik-mi-lms-mcp db-set-setting gemini_api_key --secret`
 - **Google OAuth 2.1 Proxy**:
   - `MCP_PUBLIC_URL`: `https://<your-public-domain>` (origin only, no trailing slash; on Render, `RENDER_EXTERNAL_URL` is auto-detected if `MCP_PUBLIC_URL` is unset — do not leave an old `.vercel.app` URL here when deploying to Render)
   - `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` (Authorized redirect URI: `https://<your-public-domain>/oauth/google/callback`)
   - `MCP_OAUTH_PUBLIC_ACCESS=true`
   - `MCP_OAUTH_SIGNING_SECRET`: >=32-char random secret
   - Optional static OAuth credentials (`MCP_OAUTH_CLIENT_ID`, `MCP_OAUTH_CLIENT_SECRET`) and/or `MCP_AUTH_TOKEN`
-- **Local `stdio` Only**:
-  - `LMS_EMAIL` / `LMS_PASSWORD` are used **only** in local `stdio` mode (or optional `static-bearer` owner fallback), never for public OAuth users.
 
-### 2. Local Installation & Development
+### 2. Database Schema & Supabase Setup
+
+For Supabase SQL Editor, copy and run the single consolidated file [migrations/supabase_schema.sql](migrations/supabase_schema.sql), which creates all tables idempotently (`mcp_users`, `mcp_portal_sessions`, `mcp_oauth_jti_events`, `mcp_rag_documents`, `mcp_rag_chunks`, `mcp_app_settings`), seeds default runtime settings, enables Row Level Security (`RLS`), and revokes direct PostgREST `anon` / `authenticated` access.
+
+Modular migrations in [migrations/001_init.sql](migrations/001_init.sql), [migrations/002_rag.sql](migrations/002_rag.sql), and [migrations/003_app_settings_and_rls.sql](migrations/003_app_settings_and_rls.sql) are also applied idempotently at HTTP startup (protected by a PostgreSQL advisory lock) or via `uv run stmik-mi-lms-mcp db-sync-schema`.
+
+### 3. Local Installation & Development
 
 ```powershell
 Copy-Item .env.example .env
@@ -52,18 +63,17 @@ uv run playwright install firefox
 uv run pytest -v
 ```
 
-### 3. Docker Deployment
+### 4. Docker Deployment
 
 ```bash
 docker compose up -d --build
 curl http://127.0.0.1:8000/health
 ```
 
-Tables (`mcp_users`, `mcp_portal_sessions`, `mcp_oauth_jti_events`, `mcp_rag_documents`, `mcp_rag_chunks`) in [migrations/001_init.sql](migrations/001_init.sql) and [migrations/002_rag.sql](migrations/002_rag.sql) are created idempotently on HTTP server startup (protected by PostgreSQL advisory lock).
-
 ## Security Notes
 
 - Never commit `.env`, `data/`, `session.json`, or `client_secret*.json`.
 - HTTP OAuth mode fails closed if `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `MCP_PUBLIC_URL`, or `MCP_OAUTH_SIGNING_SECRET` is missing.
-- Stored LMS passwords and session cookies are encrypted at rest with AES-256-GCM bound via per-user/per-field Associated Authenticated Data (`AAD`).
+- Stored LMS passwords, session cookies, and secret app settings (`gemini_api_key`, `openai_api_key`) are encrypted at rest with AES-256-GCM bound via per-record Associated Authenticated Data (`AAD`).
+- All `mcp_*` tables enable PostgreSQL Row Level Security with no permissive client policies and revoke privileges from `PUBLIC`, `anon`, and `authenticated` so Supabase PostgREST Data API cannot expose credentials or session tokens.
 - Remote file uploads block arbitrary server filesystem access (`file_path` outside user workspace) and validate extensions, sizes, and base64 bounds before sending multipart requests.

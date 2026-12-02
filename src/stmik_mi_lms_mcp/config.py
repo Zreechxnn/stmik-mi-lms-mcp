@@ -6,8 +6,9 @@ import base64
 import binascii
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
@@ -215,9 +216,6 @@ class Settings(BaseModel):
         default_factory=lambda: _env_str("SIAKAD_BASE_URL", "https://siakadmi.stmik-mi.ac.id")
         or "https://siakadmi.stmik-mi.ac.id"
     )
-    # Local stdio / static-bearer fallback only; public OAuth users never read these.
-    email: str | None = Field(default_factory=lambda: _env_str("LMS_EMAIL"))
-    password: str | None = Field(default_factory=lambda: os.environ.get("LMS_PASSWORD") or None)
     download_dir: Path = Field(
         default_factory=lambda: Path(_env_str("LMS_DOWNLOAD_DIR") or _default_download_dir())
     )
@@ -571,6 +569,64 @@ class Settings(BaseModel):
                 return "openai", self.rag_openai_embedding_model
             return None, None
         return None, None
+
+    def apply_db_app_settings(self, db_values: Mapping[str, str | None]) -> None:
+        """Apply validated runtime settings loaded from mcp_app_settings (DB source of truth)."""
+        key_map: dict[str, tuple[str, str]] = {
+            "lms_base_url": ("base_url", "str"),
+            "siakad_base_url": ("siakad_base_url", "str"),
+            "lms_allowed_domains": ("allowed_domains", "domains"),
+            "request_timeout_seconds": ("request_timeout_seconds", "float"),
+            "rag_embedding_provider": ("rag_embedding_provider", "lower_str"),
+            "gemini_api_key": ("gemini_api_key", "opt_str"),
+            "openai_api_key": ("openai_api_key", "opt_str"),
+            "rag_gemini_embedding_model": ("rag_gemini_embedding_model", "str"),
+            "rag_openai_embedding_model": ("rag_openai_embedding_model", "str"),
+            "rag_embedding_dimensions": ("rag_embedding_dimensions", "int"),
+            "rag_ocr_enabled": ("rag_ocr_enabled", "bool"),
+            "rag_gemini_ocr_model": ("rag_gemini_ocr_model", "str"),
+            "rag_openai_ocr_model": ("rag_openai_ocr_model", "str"),
+            "rag_max_file_bytes": ("rag_max_file_bytes", "int"),
+            "rag_max_docs_per_user": ("rag_max_docs_per_user", "int"),
+            "rag_max_chunks_per_user": ("rag_max_chunks_per_user", "int"),
+        }
+        updates: dict[str, Any] = {}
+        for db_key, raw_val in db_values.items():
+            spec = key_map.get(db_key)
+            if spec is None:
+                continue
+            field_name, kind = spec
+            if field_name in self.model_fields_set:
+                continue
+            cleaned = _clean_optional(raw_val)
+            if kind == "opt_str":
+                updates[field_name] = cleaned
+            elif cleaned is None:
+                continue
+            elif kind == "str":
+                updates[field_name] = cleaned
+            elif kind == "lower_str":
+                updates[field_name] = cleaned.lower()
+            elif kind == "domains":
+                updates[field_name] = tuple(
+                    item.strip().lower().lstrip(".")
+                    for item in cleaned.split(",")
+                    if item.strip()
+                )
+            elif kind == "int":
+                updates[field_name] = int(cleaned)
+            elif kind == "float":
+                updates[field_name] = float(cleaned)
+            elif kind == "bool":
+                updates[field_name] = cleaned.lower() in {"1", "true", "yes", "on"}
+
+        if not updates:
+            return
+        merged = {field: getattr(self, field) for field in type(self).model_fields}
+        merged.update(updates)
+        validated = type(self).model_validate(merged)
+        for field_name in updates:
+            object.__setattr__(self, field_name, getattr(validated, field_name))
 
 
 def sanitize_upload_filename(raw_name: str) -> str:

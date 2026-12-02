@@ -10,15 +10,34 @@ import pytest
 import respx
 
 from stmik_mi_lms_mcp.config import Settings
+from stmik_mi_lms_mcp import server as server_mod
 from stmik_mi_lms_mcp.server import LmsToolkit, mcp
 from stmik_mi_lms_mcp.session_store import SessionData
+
+
+@pytest.fixture(autouse=True)
+def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "LMS_BASE_URL",
+        "SIAKAD_BASE_URL",
+        "LMS_ALLOWED_DOMAINS",
+        "LMS_DOWNLOAD_DIR",
+        "LMS_SESSION_PATH",
+        "DATABASE_URL",
+        "MCP_TRANSPORT",
+        "MCP_AUTH_TOKEN",
+        "MCP_ALLOW_UNAUTHENTICATED",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(server_mod, "_stdio_manager", None)
+    monkeypatch.setattr(server_mod, "_stdio_db", None)
 
 
 def _make_toolkit(tmp_path: Path) -> LmsToolkit:
     settings = Settings(
         base_url="https://lms.stmik-mi.ac.id",
-        email=None,
-        password=None,
         session_path=tmp_path / "session.json",
         download_dir=tmp_path / "downloads",
     )

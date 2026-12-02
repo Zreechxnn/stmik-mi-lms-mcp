@@ -744,6 +744,9 @@ def test_vercel_app_entrypoint_health_and_stateless_mcp(monkeypatch: pytest.Monk
         async def fetchval(self, sql: str, *args: object) -> object:
             return None
 
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            return []
+
     class _AcquireCtx:
         async def __aenter__(self) -> _FakeConn:
             return _FakeConn()
