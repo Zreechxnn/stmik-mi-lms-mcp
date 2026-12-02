@@ -1,14 +1,14 @@
 # STMIK-MI LMS & SIAKAD MCP Server
 
-Public, multi-tenant **Model Context Protocol (MCP)** server connecting **Antigravity**, **Gemini** (Web, Enterprise, and CLI), **ChatGPT Web**, and compatible MCP clients to STMIK Mardira Indonesia's **LMS** (`https://lms.stmik-mi.ac.id`) and **SIAKAD** (`https://siakadmi.stmik-mi.ac.id`) portals.
+Multi-tenant Model Context Protocol (MCP) server connecting Antigravity, Gemini (Web, Enterprise, and CLI), ChatGPT Web, and compatible MCP clients to STMIK Mardira Indonesia's LMS (`https://lms.stmik-mi.ac.id`) and SIAKAD (`https://siakadmi.stmik-mi.ac.id`) portals.
 
-Built with Python 3.12, the official `mcp` SDK (`MCPServer`), `httpx`, and **PostgreSQL (Supabase)** with local JSON/SQLite fallback for single-user `stdio` workflows.
+Built with Python 3.12, the `mcp` SDK (`MCPServer`), `httpx`, and PostgreSQL (Supabase), with local JSON and SQLite fallback for single-user `stdio` usage.
 
 ---
 
 ## Table of Contents
 
-- [Architecture & Key Capabilities](#architecture--key-capabilities)
+- [Architecture](#architecture)
 - [MCP Tool Catalog (52 Tools)](#mcp-tool-catalog-52-tools)
   - [LMS Tools (23)](#lms-tools-23)
   - [SIAKAD Tools (23)](#siakad-tools-23)
@@ -24,12 +24,11 @@ Built with Python 3.12, the official `mcp` SDK (`MCPServer`), `httpx`, and **Pos
   - [4. Vercel Python ASGI (`app.py`)](#4-vercel-python-asgi-apppy)
 - [Connecting Remote & Local Clients](#connecting-remote--local-clients)
 - [HTTP & OAuth 2.1 Endpoints Reference](#http--oauth-21-endpoints-reference)
-- [Security & Privacy Architecture](#security--privacy-architecture)
 - [Testing](#testing)
 
 ---
 
-## Architecture & Key Capabilities
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -47,24 +46,15 @@ flowchart LR
     Manager -->|"Remote downloads (HTTP mode)"| Drive
 ```
 
-- **Dual Transport Modes**:
-  - **Local `stdio`**: Single-user desktop transport supporting interactive Mozilla Firefox Google SSO (`lms_login_google`), local filesystem downloads in `LMS_DOWNLOAD_DIR`, and optional PostgreSQL (`owner@local.mcp`) or local JSON/SQLite storage.
-  - **Remote HTTP (`streamable-http` on `/mcp` and `sse` on `/sse`)**: Designed for **Docker / Docker Compose**, **Render / Container PaaS**, or **Vercel Python ASGI** (`app.py`), with configurable `MCP_STATELESS_HTTP` and CORS support.
-- **Public Google OAuth 2.1 + PKCE Proxy & Dual Auth**:
-  - Accepts any verified Google account (`MCP_OAUTH_PUBLIC_ACCESS=true`, requires `email_verified=true`).
-  - Supports **Dynamic Client Registration (`POST /register`)**—including PKCE clients with `token_endpoint_auth_method="none"`—and optional **static OAuth credentials** (`MCP_OAUTH_CLIENT_ID` / `MCP_OAUTH_CLIENT_SECRET`) simultaneously.
-  - **One-Time Credential Linking (`/oauth/lms-link`)**: After Google Sign-In, new users are guided once to `/oauth/lms-link` (pre-filled and editable LMS email, plus a *"Lewati dulu / Skip"* option to authenticate via chat later). Subsequent OAuth logins bypass `/oauth/lms-link` once verified credentials exist.
-  - **Static Bearer Token (`MCP_AUTH_TOKEN`)**: Can run standalone or alongside OAuth 2.1 (`DualTokenVerifier`) for Antigravity, Gemini CLI, and automation scripts (`owner@local.mcp` in PostgreSQL when `DATABASE_URL` is configured).
-- **Per-User Multi-Tenant Isolation**:
-  - Every authenticated OAuth user (`uid`) receives an isolated `LmsToolkit` instance, isolated portal cookies (`mcp_portal_sessions` keyed by `user_id` + `origin_key`), encrypted credentials (`mcp_users`), isolated RAG documents/chunks (`mcp_rag_documents` / `mcp_rag_chunks`), scoped upload directory (`u_<sha256>`), and isolated Google Drive subfolder (`u{user_id}_{sanitized_email}`).
-- **Resilient Portal Client (`LmsClient` & `SiakadClient`)**:
-  - Per-origin `asyncio.Lock` prevents concurrent login/re-auth races (`_reauth_lock`).
-  - Handles Laravel Sanctum CSRF tokens, X-Inertia asset version conflicts (`409` auto-refresh), `429` rate-limit backoff with multipart rewind, `204` empty responses, and automatic session re-authentication.
-- **Google Drive Remote Download Persistence**:
-  - In remote HTTP mode, `lms_download_file` and `siakad_download_dhs` stream downloads **in memory** (`0` container disk writes) and upload/overwrite them into the user's isolated subfolder inside `GoogleDrive__FolderId` via `GoogleDrive__TokenJson` (with automatic OAuth2 token refresh), returning shareable `drive_url` and `drive_download_url` links (`anyone` reader permission) that survive container redeploys.
-- **Lecturer Document Reader & Hybrid RAG**:
-  - Extracts structured text from `.pdf`, `.docx`, `.pptx`, `.xlsx`/`.xlsm`, `.txt`/`.md`/`.csv`/`.tsv`/`.json`/`.html`/`.xml`/code files, plus optional **Vision OCR** (Gemini Vision for images & scanned PDFs; OpenAI Vision for images).
-  - Indexes chunks (`900` chars, `160` overlap) into **PostgreSQL `pgvector` HNSW (`vector(768)`) + Indonesian/simple `tsvector` GIN + `pg_trgm`** fused via **Reciprocal Rank Fusion (RRF)** (`k=60`, `vector_weight=0.6`), or **SQLite FTS5** locally. Gracefully falls back to full-text search when no embedding API key is configured.
+- Local `stdio` runs single-user desktop sessions with interactive Mozilla Firefox Google SSO (`lms_login_google`), local file downloads in `LMS_DOWNLOAD_DIR`, and optional PostgreSQL (`owner@local.mcp`) or local JSON/SQLite storage.
+- Remote HTTP runs `streamable-http` (`/mcp`) or `sse` (`/sse`) for Docker, Render/container PaaS, or Vercel Python ASGI (`app.py`), with configurable `MCP_STATELESS_HTTP` and CORS headers.
+- Public Google OAuth 2.1 + PKCE accepts any Google account with `email_verified=true` (`MCP_OAUTH_PUBLIC_ACCESS=true`), supporting both Dynamic Client Registration (`POST /register`, including PKCE `token_endpoint_auth_method="none"`) and static `MCP_OAUTH_CLIENT_ID` / `MCP_OAUTH_CLIENT_SECRET` credentials.
+- After Google Sign-In, first-time users are routed to `/oauth/lms-link` (pre-filled, editable LMS email, plus a *"Lewati dulu"* skip button to log in later via chat). Once verified credentials are saved in `mcp_users`, subsequent logins skip `/oauth/lms-link`.
+- Static Bearer auth (`MCP_AUTH_TOKEN`) can run standalone or alongside OAuth 2.1 (`DualTokenVerifier`) for Antigravity, Gemini CLI, and scripts (`owner@local.mcp` in PostgreSQL when `DATABASE_URL` is configured).
+- Each authenticated OAuth user (`uid`) gets an isolated `LmsToolkit`, encrypted portal cookies (`mcp_portal_sessions` keyed by `user_id` and `origin_key`), encrypted credentials (`mcp_users`), isolated RAG rows (`mcp_rag_documents`, `mcp_rag_chunks`), scoped upload directory (`u_<sha256>`), and Google Drive subfolder (`u{user_id}_{sanitized_email}`).
+- `LmsClient` and `SiakadClient` serialize concurrent re-authentication with per-origin `asyncio.Lock` and handle Sanctum CSRF tokens, Inertia `409` asset version refreshes, `429` rate-limit retries with multipart rewind, and `204` responses.
+- In remote HTTP mode, `lms_download_file` and `siakad_download_dhs` fetch bytes in memory (no container disk writes) and upload/overwrite files into the user's subfolder under `GoogleDrive__FolderId` via `GoogleDrive__TokenJson`, returning `drive_url` and `drive_download_url` links.
+- Document tools extract text from `.pdf`, `.docx`, `.pptx`, `.xlsx`/`.xlsm`, plain text, markup, and code files, with optional Vision OCR (Gemini Vision for images and scanned PDFs; OpenAI Vision for images). Chunks (`900` chars, `160` overlap) are indexed into PostgreSQL `pgvector` HNSW (`vector(768)`), Indonesian/simple `tsvector` GIN, and `pg_trgm` fused via Reciprocal Rank Fusion (`k=60`, `vector_weight=0.6`), or SQLite FTS5 locally, falling back to full-text search when no embedding API key is configured.
 
 ---
 
@@ -168,7 +158,7 @@ All tools are exposed with MCP `ToolAnnotations` (`read_only_hint`, `idempotent_
 | `lms_list_class_files` | Read-only | Discover and normalize class attachments (`materi`, `rps`, `tugas`, `kuis`, `ujian`, `pengumuman`), inline prompts, and external links (`kelas_id`, optional `sesi_number`, `include_inline_prompts=True`, `include_announcements=True`). |
 | `lms_read_document` | Read-only | Fetch and extract text from `url_or_path`, `file_path`, or `file_base64`+`file_name` (up to `rag_max_file_bytes`, default 15 MB). Supports 21 formats: `.pdf`, `.docx`, `.pptx`, `.xlsx`, `.xlsm`, `.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.html`, `.htm`, `.xml`, `.sql`, `.py`, `.java`, `.js`, `.ts`, `.jpg`, `.jpeg`, `.png`, `.webp`. Paginated via `offset_chars` & `max_chars` (`500..100000`, default `24000`). Supports `ocr_mode="auto" \| "always" \| "never"` and automatic RAG indexing (`index_for_rag=True`). |
 | `lms_index_class_materials` | Idempotent write | Batch-discover, extract, chunk (`900` chars / `160` overlap), embed, and index a class's attachments and inline prompts (`max_files=25` `[0..100]`, `force_reindex=False`, `ocr_mode="auto"`). Skips unchanged files by SHA-256 hash. |
-| `lms_search_materials` | Read-only | Search indexed materials with `search_mode="hybrid" \| "vector" \| "keyword"` (`limit=8` `[1..20]`, optional `kelas_id` & `source_kind` filters, `include_neighbors=True`). Uses hybrid RRF (`pgvector` HNSW + Indonesian/simple FTS + `pg_trgm`) or SQLite FTS5 locally, falling back gracefully to FTS when embeddings are not configured. |
+| `lms_search_materials` | Read-only | Search indexed materials with `search_mode="hybrid" \| "vector" \| "keyword"` (`limit=8` `[1..20]`, optional `kelas_id` & `source_kind` filters, `include_neighbors=True`). Uses hybrid RRF (`pgvector` HNSW + Indonesian/simple FTS + `pg_trgm`) or SQLite FTS5 locally, falling back to FTS when embeddings are not configured. |
 | `lms_list_indexed_materials` | Read-only | List indexed documents in the user's isolated RAG store alongside `documents_limit` (`200`), `chunks_limit` (`10000`), and active embedding config. |
 | `lms_delete_indexed_materials` | **Destructive** | Delete indexed RAG documents by `document_id`, `kelas_id` (requires `confirm_delete=True`), or `clear_all=True` (requires `confirm_delete=True`). |
 
@@ -210,7 +200,7 @@ Application-level portal and RAG settings live in PostgreSQL (`mcp_app_settings`
 - `openai_api_key` *(secret, AES-256-GCM encrypted)*
 - `rag_gemini_embedding_model` (`gemini-embedding-001`)
 - `rag_openai_embedding_model` (`text-embedding-3-small`)
-- `rag_embedding_dimensions` (`768` — must match `vector(768)` in PostgreSQL)
+- `rag_embedding_dimensions` (`768`, must match `vector(768)` in PostgreSQL)
 - `rag_ocr_enabled` (`true`)
 - `rag_gemini_ocr_model` (`gemini-2.5-flash`)
 - `rag_openai_ocr_model` (`gpt-4o-mini`)
@@ -400,7 +390,7 @@ The [`Dockerfile`](Dockerfile) builds a multi-stage `python:3.12-slim` + `uv` im
 
 | Path | Method(s) | Purpose |
 | --- | --- | --- |
-| `/` and `/health` | `GET` | Lightweight health probe (`{"status": "ok", "service": "stmik-mi-lms-mcp"}`). |
+| `/` and `/health` | `GET` | Health check endpoint (`{"status": "ok", "service": "stmik-mi-lms-mcp"}`). |
 | `/mcp` (or `MCP_PATH`) | `GET`, `POST`, `DELETE`, `OPTIONS` | Protected Streamable HTTP MCP transport endpoint (or SSE stream when `MCP_TRANSPORT=sse`, paired with `/messages`). |
 | `/.well-known/oauth-protected-resource` (+ `<MCP_PATH>` variant) | `GET`, `OPTIONS` | RFC 9728 Protected Resource Metadata. |
 | `/.well-known/oauth-authorization-server` (+ `<MCP_PATH>` variant) | `GET`, `OPTIONS` | RFC 8414 OAuth Authorization Server Metadata. |
@@ -414,24 +404,9 @@ The [`Dockerfile`](Dockerfile) builds a multi-stage `python:3.12-slim` + `uv` im
 
 ---
 
-## Security & Privacy Architecture
-
-- **Fail-Closed HTTP Startup**: Server refuses to start over HTTP if OAuth mode is missing `DATABASE_URL`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `MCP_PUBLIC_URL`, or `MCP_OAUTH_SIGNING_SECRET` (`>= 32` chars), or if non-OAuth HTTP mode lacks both `MCP_AUTH_TOKEN` and explicit `MCP_ALLOW_UNAUTHENTICATED=true`.
-- **Authenticated Encryption at Rest (`SecretBox`)**: LMS passwords, portal session cookies, and secret settings (`gemini_api_key`, `openai_api_key`) are encrypted with **AES-256-GCM** using HKDF-SHA256 derived keys and per-record Associated Authenticated Data (`AAD`: `user:{id}:lms_password`, `user:{id}:origin:{origin}`, `app_setting:{key}`).
-- **Row-Level Security (RLS)**: All `mcp_*` PostgreSQL tables enable RLS without permissive client policies and revoke all privileges from `PUBLIC`, `anon`, and `authenticated`, blocking exposure via Supabase PostgREST Data APIs.
-- **CSRF & Clickjacking Defense on `/oauth/lms-link`**: Uses a double-submit `HttpOnly` + `SameSite=Lax` + `Secure` CSRF cookie (`stmik_lms_link_csrf`), `Cache-Control: no-store`, `X-Frame-Options: DENY`, strict `Content-Security-Policy` (`frame-ancestors 'none'`), and a 5-attempt rate limit.
-- **SSRF, Path Traversal & Archive Safety**:
-  - Portal requests and downloads enforce HTTPS and host/domain allowlisting (`LMS_ALLOWED_DOMAINS`).
-  - Google Drive resumable upload `Location` headers are restricted to `https://www.googleapis.com`.
-  - Document extraction enforces max size, max PDF pages (`250`), max ZIP entries (`2000`), uncompressed size (`60 MB`), and compression ratio (`120x`) guards, rejecting encrypted archives.
-  - Remote HTTP uploads reject arbitrary server `file_path` reads outside the user's scoped folder (`file_base64` + `file_name` required).
-- **Secret Hygiene**: Never commit `.env`, `data/`, `downloads/`, `session.json`, `*.db`/`*.sqlite3`, or `client_secret*.json` (all excluded in `.gitignore`, `.dockerignore`, and `.vercelignore`).
-
----
-
 ## Testing
 
-Run the full unit and mocked integration test suite (`72` tests across `tests/`):
+Run the unit and mocked integration test suite (`72` tests across `tests/`):
 
 ```powershell
 uv run pytest -v
