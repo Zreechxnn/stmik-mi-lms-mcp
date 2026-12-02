@@ -20,7 +20,7 @@ from stmik_mi_lms_mcp.client import (
     SessionExpiredError,
 )
 from stmik_mi_lms_mcp.config import Settings
-from stmik_mi_lms_mcp.session_store import SessionData, SessionStore
+from stmik_mi_lms_mcp.session_store import InMemoryCredentialProvider, SessionData, SessionStore
 
 
 def _make_html_page(component: str, props: dict, version: str = "v1") -> str:
@@ -31,18 +31,23 @@ def _make_html_page(component: str, props: dict, version: str = "v1") -> str:
     return f'<html><body><div id="app" data-page="{payload}"></div></body></html>'
 
 
-def _make_client(tmp_path: Path, **settings_overrides: object) -> LmsClient:
+def _make_client(
+    tmp_path: Path,
+    *,
+    email: str | None = None,
+    password: str | None = None,
+    **settings_overrides: object,
+) -> LmsClient:
     defaults: dict[str, object] = {
         "base_url": "https://lms.stmik-mi.ac.id",
-        "email": None,
-        "password": None,
         "session_path": tmp_path / "session.json",
         "download_dir": tmp_path / "downloads",
     }
     defaults.update(settings_overrides)
     settings = Settings(**defaults)
     store = SessionStore(settings.session_path)
-    return LmsClient(settings, store)
+    credentials = InMemoryCredentialProvider(email, password)
+    return LmsClient(settings, store, credentials=credentials)
 
 
 @respx.mock

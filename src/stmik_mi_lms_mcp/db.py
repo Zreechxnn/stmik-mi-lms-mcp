@@ -138,12 +138,87 @@ CREATE INDEX IF NOT EXISTS mcp_rag_chunks_trgm_idx
 CREATE INDEX IF NOT EXISTS mcp_rag_chunks_hnsw_idx
     ON mcp_rag_chunks USING hnsw (embedding vector_cosine_ops)
     WHERE embedding IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS mcp_app_settings (
+    key TEXT PRIMARY KEY,
+    value_text TEXT,
+    value_enc TEXT,
+    is_secret BOOLEAN NOT NULL DEFAULT false,
+    description TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO mcp_app_settings (key, value_text, is_secret, description)
+VALUES
+    ('lms_base_url', 'https://lms.stmik-mi.ac.id', false, 'Base HTTPS URL portal LMS kampus'),
+    ('siakad_base_url', 'https://siakadmi.stmik-mi.ac.id', false, 'Base HTTPS URL portal SIAKAD kampus'),
+    ('lms_allowed_domains', 'stmik-mi.ac.id', false, 'Daftar domain HTTPS yang diizinkan untuk request & unduhan'),
+    ('request_timeout_seconds', '30', false, 'Timeout HTTP client ke portal LMS/SIAKAD dalam detik'),
+    ('rag_embedding_provider', 'auto', false, 'Provider embedding RAG: auto, gemini, openai, atau none'),
+    ('gemini_api_key', NULL, true, 'API key Google Gemini (opsional untuk embedding & Vision OCR)'),
+    ('openai_api_key', NULL, true, 'API key OpenAI (opsional untuk embedding & Vision OCR)'),
+    ('rag_gemini_embedding_model', 'gemini-embedding-001', false, 'Model embedding Google Gemini'),
+    ('rag_openai_embedding_model', 'text-embedding-3-small', false, 'Model embedding OpenAI'),
+    ('rag_embedding_dimensions', '768', false, 'Dimensi vektor embedding (harus sesuai vector(768))'),
+    ('rag_ocr_enabled', 'true', false, 'Aktifkan Vision OCR untuk gambar atau PDF hasil scan'),
+    ('rag_gemini_ocr_model', 'gemini-2.5-flash', false, 'Model Vision OCR Google Gemini'),
+    ('rag_openai_ocr_model', 'gpt-4o-mini', false, 'Model Vision OCR OpenAI'),
+    ('rag_max_file_bytes', '15728640', false, 'Batas maksimal ukuran file pembacaan dokumen (bytes)'),
+    ('rag_max_docs_per_user', '200', false, 'Batas maksimal dokumen RAG per pengguna'),
+    ('rag_max_chunks_per_user', '10000', false, 'Batas maksimal potongan teks (chunk) RAG per pengguna')
+ON CONFLICT (key) DO NOTHING;
+
+ALTER TABLE mcp_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_portal_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_oauth_jti_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_rag_documents ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_rag_chunks ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_app_settings ENABLE ROW LEVEL SECURITY;
+
+DO $$
+BEGIN
+    REVOKE ALL ON TABLE
+        mcp_users,
+        mcp_portal_sessions,
+        mcp_oauth_jti_events,
+        mcp_rag_documents,
+        mcp_rag_chunks,
+        mcp_app_settings
+    FROM PUBLIC;
+
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        REVOKE ALL ON TABLE
+            mcp_users,
+            mcp_portal_sessions,
+            mcp_oauth_jti_events,
+            mcp_rag_documents,
+            mcp_rag_chunks,
+            mcp_app_settings
+        FROM anon;
+    END IF;
+
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        REVOKE ALL ON TABLE
+            mcp_users,
+            mcp_portal_sessions,
+            mcp_oauth_jti_events,
+            mcp_rag_documents,
+            mcp_rag_chunks,
+            mcp_app_settings
+        FROM authenticated;
+    END IF;
+END
+$$;
 """
 
 
 def _load_schema_sql() -> str:
     migrations_dir = Path(__file__).resolve().parents[2] / "migrations"
-    sql_files = sorted(migrations_dir.glob("*.sql")) if migrations_dir.is_dir() else []
+    sql_files = (
+        sorted(migrations_dir.glob("[0-9][0-9][0-9]_*.sql"))
+        if migrations_dir.is_dir()
+        else []
+    )
     if sql_files:
         return "\n\n".join(path.read_text(encoding="utf-8") for path in sql_files)
     return _DEFAULT_SCHEMA_SQL
@@ -260,6 +335,22 @@ class AppDatabase(Protocol):
         clear_all: bool = False,
     ) -> int: ...
 
+    async def get_or_create_owner_user(self) -> UserRecord: ...
+
+    async def load_app_settings(self) -> dict[str, str | None]: ...
+
+    async def set_app_setting(
+        self,
+        key: str,
+        value: str | None,
+        *,
+        is_secret: bool = False,
+        description: str | None = None,
+    ) -> None: ...
+
+
+OWNER_OAUTH_EMAIL = "owner@local.mcp"
+
 
 def _db_origin_key(origin_key: str | None) -> str:
     return _PRIMARY_ORIGIN_KEY if origin_key is None else origin_key
@@ -271,6 +362,10 @@ def _password_aad(user_id: int) -> str:
 
 def _session_aad(user_id: int, db_origin: str) -> str:
     return f"user:{user_id}:origin:{db_origin}"
+
+
+def _app_setting_aad(key: str) -> str:
+    return f"app_setting:{key}"
 
 
 class PostgresDatabase:
@@ -1108,6 +1203,72 @@ class PostgresDatabase:
                 return 0
             return len(rows)
 
+    async def get_or_create_owner_user(self) -> UserRecord:
+        return await self.upsert_oauth_user(
+            OWNER_OAUTH_EMAIL,
+            display_name="Owner (Local / Static Bearer)",
+        )
+
+    async def load_app_settings(self) -> dict[str, str | None]:
+        pool = await self._ensure_ready()
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT key, value_text, value_enc, is_secret FROM mcp_app_settings"
+            )
+        out: dict[str, str | None] = {}
+        for row in rows:
+            key = str(row["key"])
+            enc = row["value_enc"]
+            raw = row["value_text"]
+            if enc:
+                try:
+                    out[key] = self._box.decrypt_text(str(enc), aad=_app_setting_aad(key))
+                except ValueError:
+                    out[key] = None
+            elif raw is not None and str(raw).strip():
+                out[key] = str(raw).strip()
+            else:
+                out[key] = None
+        return out
+
+    async def set_app_setting(
+        self,
+        key: str,
+        value: str | None,
+        *,
+        is_secret: bool = False,
+        description: str | None = None,
+    ) -> None:
+        clean_key = key.strip().lower()
+        if not clean_key:
+            raise ValueError("Setting key cannot be empty.")
+        clean_val = value.strip() if value is not None and value.strip() else None
+        if is_secret and clean_val is not None:
+            value_text = None
+            value_enc = self._box.encrypt_text(clean_val, aad=_app_setting_aad(clean_key))
+        else:
+            value_text = clean_val
+            value_enc = None
+        pool = await self._ensure_ready()
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO mcp_app_settings (key, value_text, value_enc, is_secret, description, updated_at)
+                VALUES ($1, $2, $3, $4, $5, now())
+                ON CONFLICT (key) DO UPDATE
+                SET value_text = EXCLUDED.value_text,
+                    value_enc = EXCLUDED.value_enc,
+                    is_secret = EXCLUDED.is_secret,
+                    description = COALESCE(EXCLUDED.description, mcp_app_settings.description),
+                    updated_at = now()
+                """,
+                clean_key,
+                value_text,
+                value_enc,
+                is_secret,
+                description,
+            )
+
 
 class InMemoryDatabase:
     """In-memory AppDatabase implementation with real SecretBox encryption for unit tests."""
@@ -1122,6 +1283,7 @@ class InMemoryDatabase:
         self._next_rag_doc_id = 1
         self._rag_docs: dict[int, dict[str, Any]] = {}
         self._rag_chunks: dict[int, list[dict[str, Any]]] = {}
+        self._app_settings: dict[str, tuple[str | None, str | None, bool]] = {}
 
     async def ensure_schema(self) -> None:
         return None
@@ -1592,6 +1754,46 @@ class InMemoryDatabase:
                 self._rag_docs.pop(doc_id, None)
                 self._rag_chunks.pop(doc_id, None)
             return len(to_delete)
+
+    async def get_or_create_owner_user(self) -> UserRecord:
+        return await self.upsert_oauth_user(
+            OWNER_OAUTH_EMAIL,
+            display_name="Owner (Local / Static Bearer)",
+        )
+
+    async def load_app_settings(self) -> dict[str, str | None]:
+        async with self._lock:
+            out: dict[str, str | None] = {}
+            for key, (val_text, val_enc, _is_secret) in self._app_settings.items():
+                if val_enc:
+                    try:
+                        out[key] = self._box.decrypt_text(val_enc, aad=_app_setting_aad(key))
+                    except ValueError:
+                        out[key] = None
+                elif val_text is not None and val_text.strip():
+                    out[key] = val_text.strip()
+                else:
+                    out[key] = None
+            return out
+
+    async def set_app_setting(
+        self,
+        key: str,
+        value: str | None,
+        *,
+        is_secret: bool = False,
+        description: str | None = None,
+    ) -> None:
+        clean_key = key.strip().lower()
+        if not clean_key:
+            raise ValueError("Setting key cannot be empty.")
+        clean_val = value.strip() if value is not None and value.strip() else None
+        async with self._lock:
+            if is_secret and clean_val is not None:
+                val_enc = self._box.encrypt_text(clean_val, aad=_app_setting_aad(clean_key))
+                self._app_settings[clean_key] = (None, val_enc, True)
+            else:
+                self._app_settings[clean_key] = (clean_val, None, is_secret)
 
 
 class PostgresAsyncSessionStore(AsyncSessionStore):

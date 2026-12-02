@@ -569,6 +569,7 @@ def _build_oauth_http_app(
     @asynccontextmanager
     async def _lifespan(app_instance: Starlette) -> AsyncIterator[None]:
         await db.ensure_schema()
+        await manager.sync_app_settings(force=True)
         async with inner_app.router.lifespan_context(app_instance):
             try:
                 yield
@@ -623,7 +624,7 @@ def build_http_app(
         raise ValueError(f"Unsupported HTTP transport: {settings.mcp_transport!r}")
 
     resolved_db: AppDatabase | None = db
-    if resolved_db is None and settings.oauth_enabled:
+    if resolved_db is None and (settings.oauth_enabled or settings.database_url):
         resolved_db = PostgresDatabase(settings)
 
     manager = toolkit_manager or ToolkitManager(settings, db=resolved_db)
@@ -636,11 +637,16 @@ def build_http_app(
 
     @asynccontextmanager
     async def _non_oauth_lifespan(app_instance: Starlette) -> AsyncIterator[None]:
+        if resolved_db is not None:
+            await resolved_db.ensure_schema()
+            await manager.sync_app_settings(force=True)
         async with base_lifespan(app_instance):
             try:
                 yield
             finally:
                 await manager.aclose()
+                if resolved_db is not None:
+                    await resolved_db.close()
 
     app.router.lifespan_context = _non_oauth_lifespan
     wrapped_app: ASGIApp = ToolkitManagerMiddleware(app, manager)

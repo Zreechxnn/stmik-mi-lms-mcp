@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import sys
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -24,6 +26,7 @@ from .client import (
     PaymentAllocationItem,
 )
 from .config import Settings
+from .db import PostgresDatabase
 from .doc_reader import OcrMode
 from .rag import RagSourceKind, SearchMode
 from .toolkit import (
@@ -34,10 +37,12 @@ from .toolkit import (
 )
 
 _toolkit: LmsToolkit | None = None
+_stdio_db: PostgresDatabase | None = None
+_stdio_manager: ToolkitManager | None = None
 
 
 def get_toolkit() -> LmsToolkit:
-    """Return the local stdio LmsToolkit singleton instance."""
+    """Return the fallback local LmsToolkit singleton instance (when no DB configured)."""
     global _toolkit
     if _toolkit is None:
         _toolkit = LmsToolkit()
@@ -45,18 +50,38 @@ def get_toolkit() -> LmsToolkit:
 
 
 async def _resolve_toolkit() -> LmsToolkit:
-    """Resolve the isolated per-user toolkit in HTTP mode or local singleton in stdio mode."""
+    """Resolve isolated per-user toolkit in HTTP mode, or DB owner / local toolkit in stdio."""
+    global _stdio_db, _stdio_manager
     manager = get_active_toolkit_manager()
     if manager is not None:
         return await manager.get_current_toolkit()
+
+    if _stdio_manager is not None:
+        return await _stdio_manager._get_owner_toolkit(remote_mode=False)
+
+    settings = Settings()
+    if settings.database_url:
+        _stdio_db = PostgresDatabase(settings)
+        await _stdio_db.ensure_schema()
+        _stdio_manager = ToolkitManager(settings, db=_stdio_db)
+        await _stdio_manager.sync_app_settings(force=True)
+        return await _stdio_manager._get_owner_toolkit(remote_mode=False)
+
     return get_toolkit()
 
 
 @asynccontextmanager
 async def _lifespan(_app: MCPServer) -> AsyncIterator[None]:
+    global _stdio_db, _stdio_manager
     try:
         yield
     finally:
+        if _stdio_manager is not None:
+            await _stdio_manager.aclose()
+            _stdio_manager = None
+        if _stdio_db is not None:
+            await _stdio_db.close()
+            _stdio_db = None
         if _toolkit is not None:
             await _toolkit.aclose()
 
@@ -119,7 +144,7 @@ async def lms_login_credentials(
     email: Annotated[
         str | None,
         Field(
-            description="Optional LMS/SIAKAD email. Defaults to your linked OAuth email in remote mode, or LMS_EMAIL in local stdio mode."
+            description="Optional LMS/SIAKAD email. Defaults to your linked email stored in PostgreSQL."
         ),
     ] = None,
     password: Annotated[
@@ -1095,9 +1120,54 @@ def _parse_cli_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+async def _run_db_cli(args: list[str]) -> int:
+    settings = Settings()
+    if not settings.database_url:
+        print("DATABASE_URL is required for database admin commands.", file=sys.stderr)
+        return 1
+    db = PostgresDatabase(settings)
+    try:
+        await db.ensure_schema()
+        cmd = args[0]
+        if cmd == "db-sync-schema":
+            print("Schema synchronized successfully (mcp_users, mcp_portal_sessions, mcp_oauth_jti_events, mcp_rag_*, mcp_app_settings).")
+            return 0
+        if cmd == "db-list-settings":
+            values = await db.load_app_settings()
+            masked = {
+                k: ("<set>" if ("api_key" in k or "secret" in k) and v else v)
+                for k, v in sorted(values.items())
+            }
+            print(json.dumps(masked, indent=2))
+            return 0
+        if cmd == "db-set-setting":
+            sub_parser = argparse.ArgumentParser(prog="stmik-mi-lms-mcp db-set-setting")
+            sub_parser.add_argument("key")
+            sub_parser.add_argument("--value", default=None)
+            sub_parser.add_argument("--secret", action="store_true")
+            sub_parser.add_argument("--description", default=None)
+            parsed = sub_parser.parse_args(args[1:])
+            await db.set_app_setting(
+                parsed.key,
+                parsed.value,
+                is_secret=parsed.secret,
+                description=parsed.description,
+            )
+            print(f"Updated mcp_app_settings[{parsed.key!r}] (secret={parsed.secret}).")
+            return 0
+        print(f"Unknown db command: {cmd}", file=sys.stderr)
+        return 1
+    finally:
+        await db.close()
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the STMIK-MI LMS & SIAKAD MCP server over stdio, streamable-http, or sse."""
     from .http_app import build_http_app
+
+    arg_list = list(argv) if argv is not None else sys.argv[1:]
+    if arg_list and arg_list[0] in {"db-sync-schema", "db-list-settings", "db-set-setting"}:
+        raise SystemExit(asyncio.run(_run_db_cli(arg_list)))
 
     args = _parse_cli_args(argv)
     overrides: dict[str, Any] = {}

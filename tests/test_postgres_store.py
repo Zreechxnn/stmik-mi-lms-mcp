@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from mcp.server.auth.provider import AccessToken
 import pytest
 
 from stmik_mi_lms_mcp.config import Settings
 from stmik_mi_lms_mcp.db import (
+    OWNER_OAUTH_EMAIL,
     InMemoryDatabase,
     PostgresAsyncSessionStore,
     PostgresCredentialProvider,
     PostgresDatabase,
+    _load_schema_sql,
 )
+from stmik_mi_lms_mcp.toolkit import ToolkitManager
 
 
 async def test_inmemory_db_multi_user_isolation_and_encryption() -> None:
@@ -154,3 +159,92 @@ async def test_postgres_database_pool_settings_and_schema_bootstrap(
 
     await pg.close()
     assert fake_pool.close.await_count == 1
+
+
+def test_schema_files_include_app_settings_rls_and_exclude_consolidated_script() -> None:
+    root = Path(__file__).resolve().parents[1]
+    runtime_sql = _load_schema_sql()
+    assert "CREATE TABLE IF NOT EXISTS mcp_app_settings" in runtime_sql
+    assert "ENABLE ROW LEVEL SECURITY" in runtime_sql
+    assert "REVOKE ALL ON TABLE" in runtime_sql
+
+    # Ensure _load_schema_sql() executes 001/002/003 only once and skips consolidated supabase_schema.sql
+    assert runtime_sql.count("CREATE TABLE IF NOT EXISTS mcp_users") == 1
+    assert runtime_sql.count("CREATE TABLE IF NOT EXISTS mcp_rag_documents") == 1
+
+    consolidated = (root / "migrations" / "supabase_schema.sql").read_text(encoding="utf-8")
+    for table_name in (
+        "mcp_users",
+        "mcp_portal_sessions",
+        "mcp_oauth_jti_events",
+        "mcp_rag_documents",
+        "mcp_rag_chunks",
+        "mcp_app_settings",
+    ):
+        assert f"ALTER TABLE {table_name} ENABLE ROW LEVEL SECURITY;" in consolidated
+    assert "REVOKE ALL ON TABLE" in consolidated
+    assert "FROM PUBLIC;" in consolidated
+    assert "FROM anon;" in consolidated
+    assert "FROM authenticated;" in consolidated
+
+
+async def test_app_settings_encryption_owner_user_and_toolkit_sync(tmp_path: Path) -> None:
+    db = InMemoryDatabase("0123456789abcdef0123456789abcdef")
+
+    owner = await db.get_or_create_owner_user()
+    owner_again = await db.get_or_create_owner_user()
+    assert owner.id == owner_again.id
+    assert owner.oauth_email == OWNER_OAUTH_EMAIL
+
+    # Default seeds exist and support updating encrypted API keys & portal URLs
+    await db.set_app_setting("lms_base_url", "https://lms-db.example.test")
+    await db.set_app_setting("siakad_base_url", "https://siakad-db.example.test")
+    await db.set_app_setting("lms_allowed_domains", "example.test")
+    await db.set_app_setting("gemini_api_key", "AIza-secret-db-key", is_secret=True)
+
+    val_text, val_enc, is_sec = db._app_settings["gemini_api_key"]
+    assert val_text is None
+    assert is_sec is True
+    assert str(val_enc).startswith("v1.")
+    assert "AIza-secret-db-key" not in str(val_enc)
+
+    # Swapping encrypted value across keys fails AAD check and returns None
+    db._app_settings["openai_api_key"] = (None, val_enc, True)
+
+    loaded = await db.load_app_settings()
+    assert loaded["lms_base_url"] == "https://lms-db.example.test"
+    assert loaded["gemini_api_key"] == "AIza-secret-db-key"
+    assert loaded["openai_api_key"] is None
+
+    # ToolkitManager syncs DB settings dynamically and binds static-bearer/stdio owner to DB user
+    settings = Settings(
+        session_path=tmp_path / "session.json",
+        download_dir=tmp_path / "downloads",
+        mcp_transport="stdio",
+    )
+    manager = ToolkitManager(settings, db=db)
+    await manager.sync_app_settings(force=True)
+    assert settings.base_url == "https://lms-db.example.test"
+    assert settings.siakad_base_url == "https://siakad-db.example.test"
+    assert settings.allowed_domains == ("example.test",)
+    assert settings.gemini_api_key == "AIza-secret-db-key"
+
+    stdio_tk = await manager.get_toolkit_for_token(None)
+    assert stdio_tk.remote_http_mode is False
+    owner_tk = await manager.get_toolkit_for_token(
+        AccessToken(
+            token="static-tok",
+            client_id="static-bearer",
+            scopes=["stmik:lms"],
+            subject="static-bearer",
+            claims={"uid": None},
+        )
+    )
+    assert owner_tk.remote_http_mode is True
+    assert owner_tk.user_id == owner.id
+    assert owner_tk.oauth_email == OWNER_OAUTH_EMAIL
+    assert isinstance(owner_tk.credentials, PostgresCredentialProvider)
+    assert isinstance(owner_tk.store, PostgresAsyncSessionStore)
+    assert owner_tk.client.base_url == "https://lms-db.example.test"
+    assert owner_tk.siakad.base_url == "https://siakad-db.example.test"
+    await manager.aclose()
