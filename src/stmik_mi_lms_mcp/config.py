@@ -59,6 +59,9 @@ ALLOWED_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 DEFAULT_MAX_RAG_FILE_BYTES: int = 15 * 1024 * 1024
+DEFAULT_MAX_INLINE_DOWNLOAD_BYTES: int = 4 * 1024 * 1024
+DEFAULT_REMOTE_CACHE_MAX_FILES: int = 20
+DEFAULT_REMOTE_CACHE_MAX_BYTES: int = 50 * 1024 * 1024
 
 _INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -252,6 +255,27 @@ class Settings(BaseModel):
     )
     mcp_allowed_hosts: list[str] = Field(default_factory=lambda: _env_csv("MCP_ALLOWED_HOSTS"))
     mcp_allowed_origins: list[str] = Field(default_factory=lambda: _env_csv("MCP_ALLOWED_ORIGINS"))
+    mcp_max_inline_download_bytes: int = Field(
+        default_factory=lambda: _env_int(
+            "MCP_MAX_INLINE_DOWNLOAD_BYTES", DEFAULT_MAX_INLINE_DOWNLOAD_BYTES
+        ),
+        ge=65_536,
+        le=15 * 1024 * 1024,
+    )
+    mcp_remote_cache_max_files: int = Field(
+        default_factory=lambda: _env_int(
+            "MCP_REMOTE_CACHE_MAX_FILES", DEFAULT_REMOTE_CACHE_MAX_FILES
+        ),
+        ge=1,
+        le=500,
+    )
+    mcp_remote_cache_max_bytes: int = Field(
+        default_factory=lambda: _env_int(
+            "MCP_REMOTE_CACHE_MAX_BYTES", DEFAULT_REMOTE_CACHE_MAX_BYTES
+        ),
+        ge=1024 * 1024,
+        le=1024 * 1024 * 1024,
+    )
 
     mcp_public_url: str | None = Field(default_factory=_default_public_url)
     google_client_id: str | None = Field(default_factory=lambda: _env_str("GOOGLE_CLIENT_ID"))

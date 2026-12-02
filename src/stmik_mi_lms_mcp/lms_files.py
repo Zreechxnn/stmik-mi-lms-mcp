@@ -41,21 +41,26 @@ _EXPLICIT_FILE_KEYS: frozenset[str] = frozenset(
 )
 _INLINE_TEXT_KEYS: tuple[str, ...] = (
     "deskripsi",
+    "deskripsi_tugas",
     "description",
     "instruksi",
     "instructions",
     "keterangan",
     "catatan",
     "isi",
+    "isi_forum",
+    "isi_pengumuman",
     "konten",
     "content",
     "pengumuman",
     "detail",
     "soal",
     "rencana_materi",
+    "realisasi_materi",
 )
 _TITLE_KEYS: tuple[str, ...] = (
     "judul",
+    "forum_title",
     "nama_materi",
     "nama_tugas",
     "nama_kuis",
@@ -67,6 +72,8 @@ _TITLE_KEYS: tuple[str, ...] = (
     "topik",
     "rencana_materi",
 )
+_TASK_CONTAINER_KEYS: frozenset[str] = frozenset({"tugas", "tugass", "assignments"})
+_ANNOUNCEMENT_CONTAINER_KEYS: frozenset[str] = frozenset({"pengumuman", "announcements"})
 
 
 class _TextHTMLParser(HTMLParser):
@@ -350,6 +357,87 @@ def _infer_source_kind(container_key: str, item: dict[str, Any], ref: str = "") 
     return "materi"
 
 
+def _parse_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _is_bare_filename(value: str) -> bool:
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 512:
+        return False
+    if cleaned.startswith(("http://", "https://", "/", "//", "mailto:", "tel:", "javascript:", "data:")):
+        return False
+    return "/" not in cleaned and "\\" not in cleaned
+
+
+def _resolve_siakad_base(class_detail: dict[str, Any], settings: Settings) -> str:
+    """Resolve and validate SIAKAD base URL from Inertia props or configured Settings."""
+    candidate = class_detail.get("siakad_app")
+    if isinstance(candidate, str):
+        cleaned = candidate.strip().rstrip("/")
+        if cleaned and is_valid_https_url(cleaned) and settings.is_allowed_url(cleaned):
+            return cleaned
+    return settings.siakad_base_url.rstrip("/")
+
+
+def _sanitize_item_for_discovery(container_key: str, item: dict[str, Any]) -> dict[str, Any]:
+    """Strip unsubmitted student-upload placeholder paths from task dicts."""
+    if container_key.lower() in _TASK_CONTAINER_KEYS and not item.get("uploaded_file"):
+        return {k: v for k, v in item.items() if k not in {"path", "uploaded_file"}}
+    return item
+
+
+def _synthesize_item_refs(
+    container_key: str,
+    item: dict[str, Any],
+    settings: Settings,
+) -> list[tuple[str, str, str]]:
+    """Synthesize (url_or_path, portal, filename_hint) for STMIK-MI bare-filename fields."""
+    lower_key = container_key.lower()
+    synthesized: list[tuple[str, str, str]] = []
+
+    if lower_key in _TASK_CONTAINER_KEYS:
+        lampiran = item.get("lampiran_tugas")
+        tugas_id = _parse_positive_int(item.get("tugas_id") or item.get("id"))
+        if (
+            isinstance(lampiran, str)
+            and lampiran.strip()
+            and _is_bare_filename(lampiran)
+            and _classify_ref(lampiran, key_name="lampiran_tugas", settings=settings) is None
+            and tugas_id is not None
+        ):
+            synthesized.append(
+                (f"/akademik/download_lampiran_tugas/{tugas_id}", "lms", lampiran.strip())
+            )
+
+    if lower_key in _ANNOUNCEMENT_CONTAINER_KEYS:
+        ann_file = item.get("file_lampiran")
+        ann_id = _parse_positive_int(item.get("pengumuman_id") or item.get("id"))
+        if (
+            isinstance(ann_file, str)
+            and ann_file.strip()
+            and _is_bare_filename(ann_file)
+            and _classify_ref(ann_file, key_name="file_lampiran", settings=settings) is None
+            and ann_id is not None
+        ):
+            synthesized.append(
+                (
+                    f"/pengumuman_kelas/download_lampiran_pengumuman/{ann_id}",
+                    "lms",
+                    ann_file.strip(),
+                )
+            )
+
+    return synthesized
+
+
 def discover_class_documents(
     class_detail: dict[str, Any],
     settings: Settings,
@@ -368,10 +456,73 @@ def discover_class_documents(
         )
         or (f"Kelas {kelas_id}" if kelas_id else "Kelas LMS")
     )
+    siakad_base = _resolve_siakad_base(class_detail, settings)
+    class_mk_id = _parse_positive_int(kelas.get("matakuliah_id"))
 
     result = ClassDiscoveryResult(kelas_id=kelas_id, course_name=course_name)
     seen_files: set[tuple[str, str]] = set()
     seen_ext: set[tuple[str, int | None]] = set()
+
+    def _append_file(
+        *,
+        kind: str,
+        sesi_number: int | None,
+        sesi_id: int | None,
+        topic: str | None,
+        title: str,
+        ref: str,
+        portal: str,
+        filename_hint: str | None = None,
+        inline_text: str | None = None,
+    ) -> None:
+        normalized_abs = (
+            urljoin(
+                (siakad_base if portal == "siakad" else settings.base_url.rstrip("/")) + "/",
+                ref,
+            )
+            if ref.startswith("/")
+            else ref
+        )
+        dedup_key = (normalized_abs, kind)
+        if dedup_key in seen_files:
+            return
+        seen_files.add(dedup_key)
+        result.files.append(
+            DiscoveredFile(
+                source_kind=kind,
+                kelas_id=kelas_id,
+                course_name=course_name,
+                sesi_number=sesi_number,
+                sesi_id=sesi_id,
+                topic=topic,
+                title=title,
+                url_or_path=ref,
+                portal=portal,
+                filename_hint=filename_hint or _filename_from_ref(ref, title),
+                inline_text=inline_text,
+            )
+        )
+
+    def _append_external(
+        *,
+        source_kind: str,
+        sesi_number: int | None,
+        sesi_id: int | None,
+        title: str,
+        ext_url: str,
+    ) -> None:
+        if (ext_url, sesi_number) in seen_ext:
+            return
+        seen_ext.add((ext_url, sesi_number))
+        result.external_links.append(
+            {
+                "source_kind": source_kind,
+                "sesi_number": sesi_number,
+                "sesi_id": sesi_id,
+                "title": title,
+                "url": ext_url,
+            }
+        )
 
     def _register_entry(
         *,
@@ -383,14 +534,15 @@ def discover_class_documents(
         fallback_title: str,
         record_inline: bool = True,
     ) -> None:
-        title = _first_nonempty_str(item, _TITLE_KEYS) or fallback_title
-        inline_text = _combine_inline_text(item, exclude=title)
-        source_kind = _infer_source_kind(container_key, item)
+        scanned_item = _sanitize_item_for_discovery(container_key, item)
+        title = _first_nonempty_str(scanned_item, _TITLE_KEYS) or fallback_title
+        inline_text = _combine_inline_text(scanned_item, exclude=title)
+        source_kind = _infer_source_kind(container_key, scanned_item)
 
         internal_refs: list[tuple[str, str]] = []
         external_refs: list[str] = []
         _collect_refs_recursive(
-            item,
+            scanned_item,
             settings=settings,
             key_name=container_key,
             out_internal=internal_refs,
@@ -398,47 +550,48 @@ def discover_class_documents(
         )
 
         for ref, portal in internal_refs:
-            normalized_abs = urljoin(
-                (settings.siakad_base_url if portal == "siakad" else settings.base_url) + "/",
-                ref.lstrip("/") if not ref.startswith("/") else ref,
-            ) if ref.startswith("/") else ref
-            kind = _infer_source_kind(container_key, item, ref)
-            dedup_key = (normalized_abs, kind)
-            if dedup_key in seen_files:
-                continue
-            seen_files.add(dedup_key)
-            result.files.append(
-                DiscoveredFile(
-                    source_kind=kind,
-                    kelas_id=kelas_id,
-                    course_name=course_name,
-                    sesi_number=sesi_number,
-                    sesi_id=sesi_id,
-                    topic=topic,
-                    title=title,
-                    url_or_path=ref,
-                    portal=portal,
-                    filename_hint=_filename_from_ref(ref, title),
-                    inline_text=inline_text,
-                )
+            _append_file(
+                kind=_infer_source_kind(container_key, scanned_item, ref),
+                sesi_number=sesi_number,
+                sesi_id=sesi_id,
+                topic=topic,
+                title=title,
+                ref=ref,
+                portal=portal,
+                inline_text=inline_text,
+            )
+
+        for ref, portal, hint in _synthesize_item_refs(container_key, scanned_item, settings):
+            _append_file(
+                kind=_infer_source_kind(container_key, scanned_item, ref),
+                sesi_number=sesi_number,
+                sesi_id=sesi_id,
+                topic=topic,
+                title=title,
+                ref=ref,
+                portal=portal,
+                filename_hint=hint,
+                inline_text=inline_text,
             )
 
         for ext_url in external_refs:
-            if (ext_url, sesi_number) in seen_ext:
-                continue
-            seen_ext.add((ext_url, sesi_number))
-            result.external_links.append(
-                {
-                    "source_kind": source_kind,
-                    "sesi_number": sesi_number,
-                    "sesi_id": sesi_id,
-                    "title": title,
-                    "url": ext_url,
-                }
+            _append_external(
+                source_kind=source_kind,
+                sesi_number=sesi_number,
+                sesi_id=sesi_id,
+                title=title,
+                ext_url=ext_url,
             )
 
         if include_inline_prompts and record_inline and inline_text and len(inline_text) >= 12:
-            raw_item_id = item.get("id") or item.get("tugas_id") or item.get("materi_id") or item.get("kuis_id") or ""
+            raw_item_id = (
+                scanned_item.get("id")
+                or scanned_item.get("tugas_id")
+                or scanned_item.get("materi_id")
+                or scanned_item.get("kuis_id")
+                or scanned_item.get("forum_id")
+                or ""
+            )
             source_key = f"inline:{kelas_id or 0}:{source_kind}:{sesi_number or 0}:{raw_item_id}:{title[:48]}"
             result.inline_texts.append(
                 DiscoveredInlineText(
@@ -464,6 +617,24 @@ def discover_class_documents(
         fallback_title=f"RPS {course_name}",
         record_inline=False,
     )
+    raw_rps = kelas.get("rps")
+    if (
+        isinstance(raw_rps, str)
+        and raw_rps.strip()
+        and _is_bare_filename(raw_rps)
+        and _classify_ref(raw_rps, key_name="rps", settings=settings) is None
+        and class_mk_id is not None
+    ):
+        _append_file(
+            kind="rps",
+            sesi_number=None,
+            sesi_id=None,
+            topic="RPS / Info Kelas",
+            title=f"RPS {course_name}",
+            ref=f"{siakad_base}/download_rps/{class_mk_id}",
+            portal="siakad",
+            filename_hint=raw_rps.strip(),
+        )
 
     # 2. Meeting sessions (`sesi`)
     sessions = kelas.get("sesi")
@@ -481,7 +652,7 @@ def discover_class_documents(
             scalar_sesi = {
                 k: v
                 for k, v in sesi_item.items()
-                if not isinstance(v, list)
+                if not isinstance(v, (list, dict))
             }
             _register_entry(
                 container_key="materi",
@@ -493,7 +664,65 @@ def discover_class_documents(
                 record_inline=bool(include_inline_prompts and len((_combine_inline_text(scalar_sesi) or "")) >= 20),
             )
 
-            # Nested collections inside sesi (materi, tugas, kuis, ujian, lampiran, forum)
+            raw_materi = sesi_item.get("materi")
+            sesi_mk_id = _parse_positive_int(sesi_item.get("matakuliah_id")) or class_mk_id
+            if (
+                isinstance(raw_materi, str)
+                and raw_materi.strip()
+                and _is_bare_filename(raw_materi)
+                and _classify_ref(raw_materi, key_name="materi", settings=settings) is None
+                and sesi_mk_id is not None
+            ):
+                materi_name = raw_materi.strip()
+                _append_file(
+                    kind="materi",
+                    sesi_number=sesi_num,
+                    sesi_id=sesi_id,
+                    topic=topic,
+                    title=topic or Path(materi_name).stem or f"Materi Pertemuan {sesi_num}",
+                    ref=f"{siakad_base}/download_materi/{sesi_mk_id}/{sesi_num}",
+                    portal="siakad",
+                    filename_hint=materi_name,
+                    inline_text=_combine_inline_text(scalar_sesi, exclude=topic),
+                )
+
+            raw_links = sesi_item.get("link_materi")
+            link_items = raw_links if isinstance(raw_links, list) else ([raw_links] if raw_links else [])
+            for link_idx, link_entry in enumerate(link_items, start=1):
+                if isinstance(link_entry, str):
+                    classified = _classify_ref(link_entry, key_name="link_materi", settings=settings)
+                    if classified is not None:
+                        ref_type, ref_val, ref_portal = classified
+                        link_title = topic or f"Link Materi Pertemuan {sesi_num} #{link_idx}"
+                        if ref_type == "internal":
+                            _append_file(
+                                kind="materi",
+                                sesi_number=sesi_num,
+                                sesi_id=sesi_id,
+                                topic=topic,
+                                title=link_title,
+                                ref=ref_val,
+                                portal=ref_portal,
+                            )
+                        else:
+                            _append_external(
+                                source_kind="materi",
+                                sesi_number=sesi_num,
+                                sesi_id=sesi_id,
+                                title=link_title,
+                                ext_url=ref_val,
+                            )
+                elif isinstance(link_entry, dict):
+                    _register_entry(
+                        container_key="link_materi",
+                        item=link_entry,
+                        sesi_number=sesi_num,
+                        sesi_id=sesi_id,
+                        topic=topic,
+                        fallback_title=topic or f"Link Materi Pertemuan {sesi_num} #{link_idx}",
+                    )
+
+            # Nested collections inside sesi (materi, tugas, kuis, ujian, forum, lampiran)
             for list_key in (
                 "materi",
                 "materis",
@@ -504,6 +733,8 @@ def discover_class_documents(
                 "kuis",
                 "quizzes",
                 "ujian",
+                "forum",
+                "forums",
                 "lampiran",
                 "attachments",
                 "files",

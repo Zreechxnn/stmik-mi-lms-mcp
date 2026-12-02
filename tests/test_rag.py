@@ -579,3 +579,84 @@ async def test_postgres_rag_schema_and_query_parameterization() -> None:
         "lms_delete_indexed_materials",
     ):
         assert name in by_name
+
+
+def test_discover_class_documents_real_stmik_payload_shapes() -> None:
+    settings = Settings(
+        base_url="https://lms.stmik-mi.ac.id",
+        siakad_base_url="https://siakadmi.stmik-mi.ac.id",
+    )
+    detail = {
+        "siakad_app": "https://siakadmi.stmik-mi.ac.id",
+        "kelas": {
+            "id": 1808,
+            "matakuliah": "Risk Assessment Manajamen System (RASM)",
+            "matakuliah_id": 105,
+            "rps": "RPS-Risk Assessment Manajamen System (RASM) (20261).pdf",
+            "sesi": [
+                {
+                    "sesi_id": 42449,
+                    "sesi": 7,
+                    "rencana_materi": "Praktik membuat matriks risiko dan diskusi hasil",
+                    "matakuliah_id": 105,
+                    "materi": "Materi Pertemuan - 7 Risk Assessment Manajamen System (RASM).pptx",
+                    "link_materi": [
+                        "https://youtu.be/rasm-demo",
+                        "/storage/panduan_matriks.pdf",
+                    ],
+                    "tugas": {
+                        "tugas_id": 2646,
+                        "nama_tugas": "Tugas Matriks Risiko",
+                        "deskripsi_tugas": "Susun matriks kemungkinan x dampak 5x5 beserta penjelasannya.",
+                        "lampiran_tugas": "Tugas Pertemuan 3.pptx",
+                        "uploaded_file": None,
+                        "path": "https://lms.stmik-mi.ac.id/storage/tugas/lampiran_tugas/20261/1808/jawaban/7",
+                    },
+                    "forum": {
+                        "forum_id": 91,
+                        "forum_title": "Diskusi Matriks",
+                        "isi_forum": "Bahas kelebihan dan keterbatasan matriks risiko.",
+                    },
+                }
+            ],
+        },
+        "announcements": [
+            {
+                "pengumuman_id": 12,
+                "judul": "Jadwal Pengganti",
+                "isi_pengumuman": "<p>Kuliah pengganti dilaksanakan hari Sabtu.</p>",
+                "file_lampiran": "Jadwal Revisi.pdf",
+            }
+        ],
+    }
+
+    discovered = discover_class_documents(detail, settings)
+    by_url = {f.url_or_path: f for f in discovered.files}
+    assert "https://siakadmi.stmik-mi.ac.id/download_rps/105" in by_url
+    assert by_url["https://siakadmi.stmik-mi.ac.id/download_rps/105"].portal == "siakad"
+    assert (
+        by_url["https://siakadmi.stmik-mi.ac.id/download_rps/105"].filename_hint
+        == "RPS-Risk Assessment Manajamen System (RASM) (20261).pdf"
+    )
+    assert "https://siakadmi.stmik-mi.ac.id/download_materi/105/7" in by_url
+    materi = by_url["https://siakadmi.stmik-mi.ac.id/download_materi/105/7"]
+    assert materi.portal == "siakad"
+    assert materi.sesi_number == 7
+    assert materi.filename_hint == "Materi Pertemuan - 7 Risk Assessment Manajamen System (RASM).pptx"
+    assert "/storage/panduan_matriks.pdf" in by_url
+    assert "/akademik/download_lampiran_tugas/2646" in by_url
+    assert by_url["/akademik/download_lampiran_tugas/2646"].filename_hint == "Tugas Pertemuan 3.pptx"
+    assert "/pengumuman_kelas/download_lampiran_pengumuman/12" in by_url
+    assert by_url["/pengumuman_kelas/download_lampiran_pengumuman/12"].filename_hint == "Jadwal Revisi.pdf"
+    assert all("/jawaban/7" not in url for url in by_url)
+    assert any(link["url"] == "https://youtu.be/rasm-demo" for link in discovered.external_links)
+    inline_blob = "\n".join(item.text for item in discovered.inline_texts)
+    assert "matriks kemungkinan x dampak" in inline_blob
+    assert "keterbatasan matriks risiko" in inline_blob
+    assert "Kuliah pengganti dilaksanakan" in inline_blob
+
+    detail_untrusted = {**detail, "siakad_app": "https://evil.attacker.example"}
+    safe_discovered = discover_class_documents(detail_untrusted, settings)
+    safe_urls = {f.url_or_path for f in safe_discovered.files}
+    assert "https://siakadmi.stmik-mi.ac.id/download_materi/105/7" in safe_urls
+    assert all("attacker.example" not in u for u in safe_urls)

@@ -422,6 +422,31 @@ async def test_lms_link_form_verification_retry_and_multi_user_isolation(
             assert fetched.content == b"%PDF-1.4\nalice-only-doc"
             assert "attachment" in fetched.headers["content-disposition"]
 
+            # Direct LLM delivery="both" + per-user resource isolation
+            dl_both = _call_mcp_tool(
+                client,
+                tok_a,
+                "lms_download_file",
+                {"url_or_path": "/materi/10", "delivery": "both"},
+            )
+            assert base64.b64decode(dl_both["structuredContent"]["file_base64"]) == b"%PDF-1.4\nalice-only-doc"
+            assert dl_both["content"][1]["type"] == "resource"
+
+            bob_read_alice_res = client.post(
+                "/mcp",
+                headers={**_MCP_HEADERS, "Authorization": f"Bearer {tok_b}"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "resources/read",
+                    "params": {"uri": f"lms://downloads/{dl_data['filename']}"},
+                },
+            )
+            bob_res_payload = _extract_jsonrpc_payload(
+                bob_read_alice_res.text, bob_read_alice_res.headers.get("content-type", "")
+            )
+            assert "error" in bob_res_payload or bob_res_payload.get("result", {}).get("isError") is True
+
             # Bob logging out with forget_credentials=True clears only Bob, leaving Alice untouched
             mock.post("https://lms.stmik-mi.ac.id/logout").mock(return_value=httpx.Response(204))
             mock.post("https://siakadmi.stmik-mi.ac.id/logout").mock(return_value=httpx.Response(204))
