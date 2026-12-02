@@ -9,11 +9,16 @@ import mimetypes
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlencode
+from urllib.parse import parse_qsl, quote, unquote, urlencode
 
 from mcp.server.auth.handlers.metadata import MetadataHandler, ProtectedResourceMetadataHandler
-from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
-from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
+from mcp.server.auth.middleware.auth_context import AuthContextMiddleware, auth_context_var
+from mcp.server.auth.middleware.bearer_auth import (
+    AuthenticatedUser,
+    BearerAuthBackend,
+    RequireAuthMiddleware,
+)
+from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.routes import (
     REGISTRATION_PATH,
     build_metadata,
@@ -54,9 +59,43 @@ from .oauth_provider import (
 )
 from .toolkit import (
     ToolkitManager,
+    reset_active_request_origin,
     reset_active_toolkit_manager,
+    resolve_http_download_secret_box,
+    set_active_request_origin,
     set_active_toolkit_manager,
 )
+
+
+def _extract_validated_request_origin(scope: Scope, settings: Settings) -> str | None:
+    """Derive a safe HTTP origin from Host only when it matches loopback or MCP_ALLOWED_HOSTS."""
+    if settings.mcp_public_url:
+        return settings.mcp_public_url
+    host_header = ""
+    forwarded_proto = ""
+    for raw_name, raw_value in scope.get("headers") or ():
+        lower = raw_name.lower()
+        if lower == b"host":
+            host_header = raw_value.decode("latin-1").strip()
+        elif lower == b"x-forwarded-proto":
+            forwarded_proto = raw_value.decode("latin-1").split(",", 1)[0].strip().lower()
+    if not host_header or any(ch.isspace() for ch in host_header) or "/" in host_header:
+        return None
+    hostname = host_header.split(":", 1)[0].strip("[]").lower()
+    is_loopback = hostname in {"localhost", "127.0.0.1", "::1"}
+    allowed = {item.strip().lower() for item in settings.mcp_allowed_hosts if item.strip()}
+    is_explicit_allowed = host_header.lower() in allowed or hostname in allowed
+    if not (is_loopback or is_explicit_allowed):
+        return None
+    raw_scheme = (
+        forwarded_proto
+        if forwarded_proto in {"http", "https"}
+        else str(scope.get("scheme") or "http").lower()
+    )
+    scheme = raw_scheme if raw_scheme in {"http", "https"} else "http"
+    if not is_loopback and scheme != "https":
+        scheme = "https"
+    return f"{scheme}://{host_header}"
 
 
 class ToolkitManagerMiddleware:
@@ -71,9 +110,13 @@ class ToolkitManagerMiddleware:
             await self.app(scope, receive, send)
             return
         token = set_active_toolkit_manager(self.manager)
+        origin_token = set_active_request_origin(
+            _extract_validated_request_origin(scope, self.manager.settings)
+        )
         try:
             await self.app(scope, receive, send)
         finally:
+            reset_active_request_origin(origin_token)
             reset_active_toolkit_manager(token)
 
 
@@ -120,7 +163,9 @@ class BearerTokenAuthMiddleware:
 
         path = scope.get("path") or ""
         method = (scope.get("method") or "").upper()
-        if path in self._public_paths and method in {"GET", "HEAD"}:
+        if (path in self._public_paths and method in {"GET", "HEAD"}) or (
+            path.startswith("/downloads/") and method in {"GET", "HEAD", "OPTIONS"}
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -139,7 +184,19 @@ class BearerTokenAuthMiddleware:
             await response(scope, receive, send)
             return
 
-        await self.app(scope, receive, send)
+        auth_user = AuthenticatedUser(
+            AccessToken(
+                token="static-bearer",
+                client_id="static-bearer",
+                scopes=list(DEFAULT_OAUTH_SCOPES),
+                subject="static-bearer",
+            )
+        )
+        auth_token = auth_context_var.set(auth_user)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            auth_context_var.reset(auth_token)
 
 
 class TokenEndpointBasicCompatMiddleware:
@@ -331,10 +388,42 @@ def _protect_transport_routes(
     return wrapped
 
 
+def _build_content_disposition(filename: str) -> str:
+    """Build RFC 5987 Content-Disposition header with safe ASCII fallback and UTF-8 filename*."""
+    ascii_name = (
+        filename.encode("ascii", "ignore")
+        .decode("ascii")
+        .replace('"', "")
+        .replace("\\", "")
+        .strip()
+        or "download.bin"
+    )
+    utf8_name = quote(filename, safe="")
+    return f'attachment; filename="{ascii_name}"; filename*=UTF-8\'\'{utf8_name}'
+
+
+def _download_cors_headers(request: Request, settings: Settings) -> dict[str, str]:
+    allowed = settings.mcp_allowed_origins
+    origin_hdr = request.headers.get("origin")
+    allow_origin = "*"
+    if allowed:
+        allow_origin = origin_hdr if origin_hdr and origin_hdr in allowed else allowed[0]
+    return {
+        "Access-Control-Allow-Origin": allow_origin,
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Expose-Headers": "Content-Disposition, Content-Length",
+    }
+
+
 def _build_signed_download_handler(manager: ToolkitManager) -> Any:
     async def handle_download(request: Request) -> Response:
+        cors_headers = _download_cors_headers(request, manager.settings)
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers={**cors_headers, "Cache-Control": "no-store"})
+
         if manager.secret_box is None:
-            return JSONResponse({"error": "downloads_unavailable"}, status_code=404)
+            return JSONResponse({"error": "downloads_unavailable"}, status_code=404, headers=cors_headers)
 
         raw_token = str(request.path_params.get("download_token") or "")
         payload = manager.secret_box.verify_download_token(raw_token)
@@ -342,7 +431,7 @@ def _build_signed_download_handler(manager: ToolkitManager) -> Any:
             return JSONResponse(
                 {"error": "invalid_or_expired_token"},
                 status_code=403,
-                headers={"Cache-Control": "no-store"},
+                headers={**cors_headers, "Cache-Control": "no-store"},
             )
 
         uid = int(payload["uid"])
@@ -358,7 +447,7 @@ def _build_signed_download_handler(manager: ToolkitManager) -> Any:
             return JSONResponse(
                 {"error": "user_not_found"},
                 status_code=404,
-                headers={"Cache-Control": "no-store"},
+                headers={**cors_headers, "Cache-Control": "no-store"},
             )
 
         raw_bytes: bytes | None = None
@@ -369,7 +458,7 @@ def _build_signed_download_handler(manager: ToolkitManager) -> Any:
             try:
                 safe_rel = sanitize_upload_filename(str(rel))
             except ValueError:
-                return JSONResponse({"error": "invalid_filename"}, status_code=400)
+                return JSONResponse({"error": "invalid_filename"}, status_code=400, headers=cors_headers)
             user_root = toolkit.download_dir.resolve()
             candidate = (user_root / safe_rel).resolve()
             if candidate.is_relative_to(user_root) and candidate.is_file():
@@ -381,34 +470,47 @@ def _build_signed_download_handler(manager: ToolkitManager) -> Any:
 
         if raw_bytes is None:
             try:
+                if manager.settings.mcp_stateless_http or manager.db is not None:
+                    await toolkit.refresh_sessions()
                 if kind == "dhs":
                     raw_bytes, fetched_name, content_type = await toolkit.siakad.fetch_dhs_bytes(
-                        semesters=sem
+                        semesters=sem,
+                        target_filename=str(rel) if rel else None,
                     )
                 else:
                     if not src:
-                        return JSONResponse({"error": "file_not_found"}, status_code=404)
+                        return JSONResponse({"error": "file_not_found"}, status_code=404, headers=cors_headers)
                     client = toolkit.siakad if portal == "siakad" else toolkit.client
                     raw_bytes, fetched_name, content_type = await client.fetch_download_bytes(
-                        str(src)
+                        str(src),
+                        fallback_filename=str(rel) if rel else None,
                     )
                 filename = sanitize_upload_filename(str(rel or fetched_name))
             except (LmsError, ValueError) as exc:
                 return JSONResponse(
                     {"error": "download_failed", "error_description": str(exc)},
                     status_code=502,
-                    headers={"Cache-Control": "no-store"},
+                    headers={**cors_headers, "Cache-Control": "no-store"},
                 )
 
-        safe_header_name = filename.replace('"', "")
+        media_type = content_type.split(";")[0].strip()
+        if not media_type or media_type == "application/octet-stream":
+            guessed_ct, _ = mimetypes.guess_type(filename)
+            if guessed_ct:
+                media_type = guessed_ct
+        media_type = media_type or "application/octet-stream"
+
+        headers = {
+            **cors_headers,
+            "Content-Disposition": _build_content_disposition(filename),
+            "Content-Length": str(len(raw_bytes)),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
         return Response(
-            content=raw_bytes,
-            media_type=(content_type.split(";")[0].strip() or "application/octet-stream"),
-            headers={
-                "Content-Disposition": f'attachment; filename="{safe_header_name}"',
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "no-store",
-            },
+            content=b"" if request.method == "HEAD" else raw_bytes,
+            media_type=media_type,
+            headers=headers,
         )
 
     return handle_download
@@ -556,7 +658,7 @@ def _build_oauth_http_app(
         Route(
             "/downloads/{download_token}",
             endpoint=_build_signed_download_handler(manager),
-            methods=["GET"],
+            methods=["GET", "HEAD", "OPTIONS"],
         ),
     ]
 
@@ -628,11 +730,20 @@ def build_http_app(
         resolved_db = PostgresDatabase(settings)
 
     manager = toolkit_manager or ToolkitManager(settings, db=resolved_db)
+    if manager.secret_box is None:
+        manager.secret_box = resolve_http_download_secret_box(settings)
 
     if settings.oauth_enabled:
         assert resolved_db is not None
         return _build_oauth_http_app(app, settings, db=resolved_db, manager=manager)
 
+    app.router.routes.append(
+        Route(
+            "/downloads/{download_token}",
+            endpoint=_build_signed_download_handler(manager),
+            methods=["GET", "HEAD", "OPTIONS"],
+        )
+    )
     base_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
