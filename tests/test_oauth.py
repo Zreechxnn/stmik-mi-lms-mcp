@@ -47,6 +47,7 @@ def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "MCP_ALLOWED_HOSTS",
         "MCP_ALLOWED_ORIGINS",
         "MCP_PUBLIC_URL",
+        "RENDER_EXTERNAL_URL",
         "GOOGLE_CLIENT_ID",
         "GOOGLE_CLIENT_SECRET",
         "MCP_OAUTH_PUBLIC_ACCESS",
@@ -209,6 +210,37 @@ def test_oauth_discovery_and_401_challenge() -> None:
         assert as_body["token_endpoint"] == "https://lms-mcp.vercel.app/token"
         assert as_body["registration_endpoint"] == "https://lms-mcp.vercel.app/register"
         assert as_body["code_challenge_methods_supported"] == ["S256"]
+        assert "none" in as_body["token_endpoint_auth_methods_supported"]
+        assert as_body["scopes_supported"] == ["mcp:tools"]
+
+        for alias_path in (
+            "/.well-known/openid-configuration",
+            "/.well-known/oauth-authorization-server/mcp",
+            "/.well-known/openid-configuration/mcp",
+        ):
+            alias_resp = client.get(alias_path)
+            assert alias_resp.status_code == 200
+            assert alias_resp.json()["issuer"] == "https://lms-mcp.vercel.app"
+
+        preflight = client.options(
+            "/mcp",
+            headers={
+                "Origin": "https://gemini.google.com",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "Authorization, Content-Type, Mcp-Session-Id",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == "*"
+
+        cors_401 = client.post(
+            "/mcp",
+            headers={**_MCP_HEADERS, "Origin": "https://gemini.google.com"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
+        assert cors_401.status_code == 401
+        exposed = (cors_401.headers.get("access-control-expose-headers") or "").lower()
+        assert "www-authenticate" in exposed
 
 
 async def test_stateless_dcr_cross_instance_public_google_oauth_and_mcp_tools() -> None:
@@ -749,3 +781,88 @@ def test_vercel_app_entrypoint_health_and_stateless_mcp(monkeypatch: pytest.Monk
             json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
         )
         assert mcp_resp.status_code == 200
+
+
+async def test_render_env_and_public_pkce_none_dcr_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://stmik-mi-lms-mcp.onrender.com/")
+    render_settings = Settings()
+    assert render_settings.mcp_public_url == "https://stmik-mi-lms-mcp.onrender.com"
+
+    settings = _oauth_settings(mcp_public_url="https://stmik-mi-lms-mcp.onrender.com")
+    db = InMemoryDatabase(_SIGNING_SECRET)
+    u = await db.upsert_oauth_user("gemini@gmail.com", google_sub="g-none-1")
+    await db.set_user_lms_credentials(u.id, "gemini@gmail.com", "pw")
+
+    app = build_http_app(mcp, settings, db=db)
+    verifier, challenge = _pkce_pair()
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route(host="testserver").pass_through()
+        mock.post(GOOGLE_TOKEN_URL).mock(
+            return_value=httpx.Response(200, json={"access_token": "g-tok"})
+        )
+        mock.get(GOOGLE_USERINFO_URL).mock(
+            return_value=httpx.Response(
+                200, json={"sub": "g-none-1", "email": "gemini@gmail.com", "email_verified": True}
+            )
+        )
+
+        with TestClient(app) as client:
+            reg_resp = client.post(
+                "/register",
+                json={
+                    "client_name": "Gemini Public PKCE",
+                    "redirect_uris": ["https://gemini.google.com/oauth/callback"],
+                    "token_endpoint_auth_method": "none",
+                    "grant_types": ["authorization_code"],
+                    "response_types": ["code"],
+                },
+            )
+            assert reg_resp.status_code == 201
+            reg_data = reg_resp.json()
+            assert reg_data["token_endpoint_auth_method"] == "none"
+            assert reg_data.get("client_secret") is None
+
+            auth_resp = client.get(
+                "/authorize",
+                params={
+                    "client_id": reg_data["client_id"],
+                    "redirect_uri": "https://gemini.google.com/oauth/callback",
+                    "response_type": "code",
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "resource": "https://stmik-mi-lms-mcp.onrender.com",
+                    "state": "gem-st",
+                },
+                follow_redirects=False,
+            )
+            assert auth_resp.status_code == 302
+            upstream_state = parse_qs(urlparse(auth_resp.headers["location"]).query)["state"][0]
+
+            cb_resp = client.get(
+                "/oauth/google/callback",
+                params={"code": "g-code", "state": upstream_state},
+                follow_redirects=False,
+            )
+            assert cb_resp.status_code == 302
+            mcp_code = parse_qs(urlparse(cb_resp.headers["location"]).query)["code"][0]
+
+            tok_resp = client.post(
+                "/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": mcp_code,
+                    "redirect_uri": "https://gemini.google.com/oauth/callback",
+                    "client_id": reg_data["client_id"],
+                    "code_verifier": verifier,
+                },
+            )
+            assert tok_resp.status_code == 200
+            access_token = tok_resp.json()["access_token"]
+
+            mcp_resp = client.post(
+                "/mcp",
+                headers={**_MCP_HEADERS, "Authorization": f"Bearer {access_token}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            )
+            assert mcp_resp.status_code == 200

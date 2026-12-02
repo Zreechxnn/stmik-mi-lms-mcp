@@ -11,11 +11,12 @@ from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode
 
-from mcp.server.auth.handlers.metadata import ProtectedResourceMetadataHandler
+from mcp.server.auth.handlers.metadata import MetadataHandler, ProtectedResourceMetadataHandler
 from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
 from mcp.server.auth.routes import (
     REGISTRATION_PATH,
+    build_metadata,
     build_resource_metadata_url,
     cors_middleware,
     create_auth_routes,
@@ -221,26 +222,24 @@ class TokenEndpointBasicCompatMiddleware:
             pairs.append(("client_id", basic_id))
 
         effective_id = next((v for k, v in pairs if k == "client_id"), basic_id)
-        if (
-            self.static_client_id
-            and hmac.compare_digest(effective_id, self.static_client_id)
+        existing_secret = next((v for k, v in pairs if k == "client_secret"), None)
+        if existing_secret is not None and not hmac.compare_digest(existing_secret, basic_secret):
+            resp = JSONResponse(
+                {
+                    "error": "invalid_client",
+                    "error_description": "Conflicting client_secret in Basic header and form body.",
+                },
+                status_code=401,
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+            await resp(scope, receive, send)
+            return
+        if existing_secret is None and (
+            basic_secret
+            or (self.static_client_id and hmac.compare_digest(effective_id, self.static_client_id))
+            or path == "/revoke"
         ):
-            existing_secret = next((v for k, v in pairs if k == "client_secret"), None)
-            if existing_secret is not None and not hmac.compare_digest(existing_secret, basic_secret):
-                resp = JSONResponse(
-                    {
-                        "error": "invalid_client",
-                        "error_description": "Conflicting client_secret in Basic header and form body.",
-                    },
-                    status_code=401,
-                    headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
-                )
-                await resp(scope, receive, send)
-                return
-            if existing_secret is None:
-                pairs.append(("client_secret", basic_secret))
-        elif path == "/revoke" and "client_secret" not in keys:
-            pairs.append(("client_secret", ""))
+            pairs.append(("client_secret", basic_secret))
 
         new_body = urlencode(pairs).encode("utf-8")
         new_headers = [
@@ -272,6 +271,24 @@ def build_transport_security(settings: Settings) -> TransportSecuritySettings | 
     )
 
 
+def _wrap_cors_mcp(app: ASGIApp, settings: Settings) -> ASGIApp:
+    origins = settings.mcp_allowed_origins or ["*"]
+    return CORSMiddleware(
+        app=app,
+        allow_origins=origins,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "Mcp-Session-Id",
+            MCP_PROTOCOL_VERSION_HEADER,
+            "Last-Event-ID",
+        ],
+        expose_headers=["WWW-Authenticate", "Mcp-Session-Id"],
+    )
+
+
 def _protect_transport_routes(
     routes: list[BaseRoute],
     settings: Settings,
@@ -286,11 +303,15 @@ def _protect_transport_routes(
     for route in routes:
         route_path = getattr(route, "path", None)
         if isinstance(route, Route) and route_path in protected_paths:
+            methods = sorted({*(route.methods or ()), "OPTIONS"}) if route.methods else None
             wrapped.append(
                 Route(
                     route.path,
-                    endpoint=RequireAuthMiddleware(route.app, [], resource_metadata_url),
-                    methods=list(route.methods) if route.methods else None,
+                    endpoint=_wrap_cors_mcp(
+                        RequireAuthMiddleware(route.app, [], resource_metadata_url),
+                        settings,
+                    ),
+                    methods=methods,
                     name=route.name,
                 )
             )
@@ -298,7 +319,10 @@ def _protect_transport_routes(
             wrapped.append(
                 Mount(
                     route.path,
-                    app=RequireAuthMiddleware(route.app, [], resource_metadata_url),
+                    app=_wrap_cors_mcp(
+                        RequireAuthMiddleware(route.app, [], resource_metadata_url),
+                        settings,
+                    ),
                     name=route.name,
                 )
             )
@@ -417,12 +441,61 @@ def _build_oauth_http_app(
     assert resource_server_url is not None
     resource_metadata_url = build_resource_metadata_url(resource_server_url)
 
+    as_metadata = build_metadata(
+        issuer_url=issuer_url,
+        service_documentation_url=None,
+        client_registration_options=reg_options,
+        revocation_options=rev_options,
+    ).model_copy(
+        update={
+            "scopes_supported": list(DEFAULT_OAUTH_SCOPES),
+            "token_endpoint_auth_methods_supported": [
+                "client_secret_post",
+                "client_secret_basic",
+                "none",
+            ],
+            "revocation_endpoint_auth_methods_supported": (
+                ["client_secret_post", "client_secret_basic", "none"]
+                if rev_options.enabled
+                else None
+            ),
+        }
+    )
+    as_metadata_endpoint = cors_middleware(
+        MetadataHandler(as_metadata).handle,
+        ["GET", "OPTIONS"],
+    )
+    as_metadata_paths: list[str] = [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+    ]
+    if settings.mcp_path != "/":
+        as_metadata_paths.extend(
+            [
+                f"/.well-known/oauth-authorization-server{settings.mcp_path}",
+                f"/.well-known/openid-configuration{settings.mcp_path}",
+            ]
+        )
+
     auth_routes = create_auth_routes(
         provider=provider,
         issuer_url=issuer_url,
         client_registration_options=reg_options,
         revocation_options=rev_options,
     )
+    auth_routes = [
+        route
+        for route in auth_routes
+        if getattr(route, "path", None) != "/.well-known/oauth-authorization-server"
+    ]
+    for meta_path in as_metadata_paths:
+        auth_routes.append(
+            Route(
+                meta_path,
+                endpoint=as_metadata_endpoint,
+                methods=["GET", "OPTIONS"],
+            )
+        )
     if settings.mcp_oauth_dcr_enabled:
         stateless_register = StatelessRegistrationHandler(provider, reg_options)
         limited_register = RequestBodyLimitMiddleware(

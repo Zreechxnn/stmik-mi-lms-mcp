@@ -83,6 +83,11 @@ def _default_public_url() -> str | None:
     explicit = _env_str("MCP_PUBLIC_URL")
     if explicit:
         return explicit
+    render_url = _env_str("RENDER_EXTERNAL_URL")
+    if render_url:
+        cleaned_render = render_url.rstrip("/")
+        if cleaned_render.startswith(("https://", "http://")):
+            return cleaned_render
     if _env_str("VERCEL_ENV") == "production":
         prod_host = _env_str("VERCEL_PROJECT_PRODUCTION_URL")
         if prod_host:

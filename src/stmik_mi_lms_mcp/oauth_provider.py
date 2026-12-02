@@ -59,6 +59,7 @@ _TRUSTED_STATIC_REDIRECT_HOSTS: frozenset[str] = frozenset(
         "chatgpt.com",
         "chat.openai.com",
         "gemini.google.com",
+        "business.gemini.google",
         "oauth-redirect.googleusercontent.com",
         "oauth-redirect-sandbox.googleusercontent.com",
         "vertexaisearch.cloud.google.com",
@@ -673,13 +674,17 @@ class GoogleProxyOAuthProvider(
             )
 
     def _validate_target_resource(self, requested_resource: str | None) -> str:
-        if requested_resource is not None and (
-            _normalize_url_key(requested_resource) != _normalize_url_key(self.resource_server_url)
-        ):
-            raise AuthorizeError(
-                error="invalid_target",
-                error_description="Requested resource does not match this MCP server.",
-            )
+        if requested_resource is not None:
+            normalized = _normalize_url_key(requested_resource)
+            allowed = {
+                _normalize_url_key(self.resource_server_url),
+                _normalize_url_key(self.public_url),
+            }
+            if normalized not in allowed:
+                raise AuthorizeError(
+                    error="invalid_target",
+                    error_description="Requested resource does not match this MCP server.",
+                )
         return self.resource_server_url
 
     async def authorize(
