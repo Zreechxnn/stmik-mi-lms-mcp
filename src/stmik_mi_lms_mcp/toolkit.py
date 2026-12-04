@@ -5,12 +5,15 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
+
+import httpx
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
@@ -31,12 +34,17 @@ from .client import (
     SiakadClient,
 )
 from .config import (
+    ALLOWED_ASSIGNMENT_EXTENSIONS,
     ALLOWED_DOCUMENT_EXTENSIONS,
+    DEFAULT_MAX_ASSIGNMENT_BYTES,
     Settings,
     decode_base64_upload,
     extract_hostname,
+    sanitize_upload_filename,
+    validate_public_https_url,
     validate_upload_file,
 )
+from .crypto import SecretBox
 from .db import (
     AppDatabase,
     DatabaseRagStoreAdapter,
@@ -1052,28 +1060,216 @@ class LmsToolkit:
             "clear_all": clear_all,
         }
 
+    async def _fetch_remote_assignment_bytes(
+        self,
+        *,
+        file_url: str | None = None,
+        drive_file_id: str | None = None,
+        file_name: str | None = None,
+    ) -> tuple[str, bytes]:
+        if drive_file_id and drive_file_id.strip():
+            if self.drive_client is None:
+                raise LmsValidationError(
+                    "Google Drive storage is not configured on this server for drive_file_id."
+                )
+            resolved_name, raw_bytes = await self.drive_client.download_file(
+                drive_file_id.strip(),
+                max_bytes=DEFAULT_MAX_ASSIGNMENT_BYTES,
+            )
+            final_name = (
+                sanitize_upload_filename(file_name)
+                if file_name and file_name.strip()
+                else resolved_name
+            )
+            return final_name, raw_bytes
+
+        assert file_url is not None
+        cleaned_url = file_url.strip()
+        if self.drive_client is not None:
+            parsed_drive = urlparse(cleaned_url)
+            if (parsed_drive.hostname or "").lower() == "drive.google.com":
+                drive_match = re.search(r"/file/d/([A-Za-z0-9_-]{4,128})", parsed_drive.path)
+                extracted_id = (
+                    drive_match.group(1)
+                    if drive_match
+                    else (parse_qs(parsed_drive.query).get("id") or [None])[0]
+                )
+                if extracted_id:
+                    resolved_name, raw_bytes = await self.drive_client.download_file(
+                        extracted_id,
+                        max_bytes=DEFAULT_MAX_ASSIGNMENT_BYTES,
+                    )
+                    final_name = (
+                        sanitize_upload_filename(file_name)
+                        if file_name and file_name.strip()
+                        else resolved_name
+                    )
+                    return final_name, raw_bytes
+
+        try:
+            safe_url = validate_public_https_url(cleaned_url)
+        except ValueError as exc:
+            raise LmsValidationError(str(exc)) from exc
+
+        chunks: list[bytes] = []
+        total = 0
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as http_client:
+            async with http_client.stream("GET", safe_url) as resp:
+                try:
+                    validate_public_https_url(str(resp.url))
+                except ValueError as exc:
+                    raise LmsValidationError(str(exc)) from exc
+                if resp.status_code >= 400:
+                    raise LmsHttpError(
+                        f"Failed to download file_url (HTTP {resp.status_code})."
+                    )
+                content_length = resp.headers.get("content-length")
+                if content_length:
+                    try:
+                        if int(content_length) > DEFAULT_MAX_ASSIGNMENT_BYTES:
+                            limit_mb = DEFAULT_MAX_ASSIGNMENT_BYTES / (1024 * 1024)
+                            raise LmsValidationError(
+                                f"Remote file exceeds the {limit_mb:.1f} MB upload limit."
+                            )
+                    except ValueError as exc:
+                        if "exceeds" in str(exc):
+                            raise
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > DEFAULT_MAX_ASSIGNMENT_BYTES:
+                        limit_mb = DEFAULT_MAX_ASSIGNMENT_BYTES / (1024 * 1024)
+                        raise LmsValidationError(
+                            f"Remote file exceeds the {limit_mb:.1f} MB upload limit."
+                        )
+                    chunks.append(chunk)
+
+                inferred_name = None
+                if file_name and file_name.strip():
+                    inferred_name = file_name.strip()
+                else:
+                    disp = resp.headers.get("content-disposition") or ""
+                    cd_match = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";\r\n]+)"?', disp, re.I)
+                    if cd_match:
+                        inferred_name = cd_match.group(1).strip()
+                    else:
+                        path_name = Path(urlparse(str(resp.url)).path).name
+                        if path_name:
+                            inferred_name = path_name
+
+        final_name = sanitize_upload_filename(inferred_name or "assignment.pdf")
+        return final_name, b"".join(chunks)
+
+    def _build_assignment_upload_portal_response(
+        self,
+        *,
+        tugas_id: int,
+        kelas_id: int,
+        sesi_id: int,
+    ) -> dict[str, Any] | None:
+        if not self.remote_http_mode or not self.settings.mcp_public_url:
+            return None
+        secret = self.settings.effective_encryption_secret
+        if not secret or len(secret.strip()) < 16:
+            return None
+        token = SecretBox(secret).sign_upload_token(
+            {
+                "user_id": int(self.user_id or 0),
+                "tugas_id": tugas_id,
+                "kelas_id": kelas_id,
+                "sesi_id": sesi_id,
+            },
+            ttl_seconds=900,
+        )
+        base_url = str(self.settings.mcp_public_url).rstrip("/")
+        return {
+            "status": "awaiting_file",
+            "message": (
+                "File belum diterima. Gunakan upload_url atau api_upload_endpoint untuk mengunggah tugas langsung ke LMS."
+            ),
+            "upload_url": f"{base_url}/assignment-upload?{urlencode({'t': token})}",
+            "api_upload_endpoint": f"{base_url}/api/assignments/upload",
+            "expires_in_seconds": 900,
+            "tugas_id": tugas_id,
+            "kelas_id": kelas_id,
+            "sesi_id": sesi_id,
+            "allowed_extensions": sorted(ALLOWED_ASSIGNMENT_EXTENSIONS),
+            "max_bytes": DEFAULT_MAX_ASSIGNMENT_BYTES,
+            "instructions": (
+                "Jika agent bisa mengirim HTTP multipart/form-data, POST fields "
+                "(tugas_id, kelas_id, sesi_id, file_tugas) ke api_upload_endpoint dengan Authorization Bearer token. "
+                "Jika tidak, tampilkan upload_url ke mahasiswa agar bisa drop/pilih file dan langsung diupload ke LMS."
+            ),
+        }
+
     async def submit_assignment(
         self,
         *,
         tugas_id: int,
         kelas_id: int,
         sesi_id: int,
-        jenis_tugas: str,
+        jenis_tugas: str | None = None,
         link_tugas: str | None = None,
         file_path: str | None = None,
         file_base64: str | None = None,
         file_name: str | None = None,
+        file_bytes: bytes | None = None,
+        file_url: str | None = None,
+        drive_file_id: str | None = None,
     ) -> dict[str, Any]:
         """Submit an assignment (link or file upload)."""
+        has_inline_file = bool(
+            (file_path and file_path.strip())
+            or (file_base64 and file_base64.strip())
+            or file_bytes is not None
+        )
+        has_remote_ref = bool((file_url and file_url.strip()) or (drive_file_id and drive_file_id.strip()))
+        mode = jenis_tugas.strip().lower() if (jenis_tugas and jenis_tugas.strip()) else None
+
+        if mode is None:
+            if has_inline_file or has_remote_ref:
+                mode = "upload"
+            elif link_tugas and link_tugas.strip():
+                mode = "link"
+            else:
+                portal = self._build_assignment_upload_portal_response(
+                    tugas_id=tugas_id, kelas_id=kelas_id, sesi_id=sesi_id
+                )
+                if portal is not None:
+                    return portal
+                mode = "upload"
+
+        if mode == "upload":
+            if has_remote_ref and not has_inline_file:
+                resolved_name, fetched_bytes = await self._fetch_remote_assignment_bytes(
+                    file_url=file_url,
+                    drive_file_id=drive_file_id,
+                    file_name=file_name,
+                )
+                return await self.client.submit_assignment(
+                    tugas_id=tugas_id,
+                    kelas_id=kelas_id,
+                    sesi_id=sesi_id,
+                    jenis_tugas="upload",
+                    file_bytes=fetched_bytes,
+                    file_name=resolved_name,
+                )
+            if not has_inline_file and not has_remote_ref:
+                portal = self._build_assignment_upload_portal_response(
+                    tugas_id=tugas_id, kelas_id=kelas_id, sesi_id=sesi_id
+                )
+                if portal is not None:
+                    return portal
+
         return await self.client.submit_assignment(
             tugas_id=tugas_id,
             kelas_id=kelas_id,
             sesi_id=sesi_id,
-            jenis_tugas=jenis_tugas,
+            jenis_tugas=mode,
             link_tugas=link_tugas,
             file_path=file_path,
             file_base64=file_base64,
             file_name=file_name,
+            file_bytes=file_bytes,
         )
 
     async def submit_quiz(

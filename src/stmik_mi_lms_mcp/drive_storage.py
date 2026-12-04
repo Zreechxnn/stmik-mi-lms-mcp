@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import (
+    _DRIVE_FOLDER_ID_RE,
     DEFAULT_MAX_DRIVE_UPLOAD_BYTES,
     is_valid_https_url,
     parse_google_drive_token_json,
@@ -559,3 +560,50 @@ class GoogleDriveClient:
             "drive_download_url": drive_download_url,
             "overwritten": existing_id is not None,
         }
+
+    async def download_file(self, file_id: str, *, max_bytes: int) -> tuple[str, bytes]:
+        """Download a file's filename and bytes from Google Drive by file_id."""
+        cleaned_id = file_id.strip()
+        if not _DRIVE_FOLDER_ID_RE.fullmatch(cleaned_id):
+            raise GoogleDriveError(f"Format drive_file_id tidak valid: {file_id!r}")
+
+        meta_resp = await self._request_drive(
+            "GET",
+            f"{_DRIVE_FILES_URL}/{cleaned_id}",
+            params={"fields": "id,name,size,mimeType", "supportsAllDrives": "true"},
+        )
+        if meta_resp.status_code >= 400:
+            raise GoogleDriveError(
+                f"Gagal membaca metadata file Google Drive ({_extract_drive_error_message(meta_resp)})."
+            )
+        meta = meta_resp.json() or {}
+        raw_name = str(meta.get("name") or f"{cleaned_id}.bin")
+        safe_name = sanitize_upload_filename(raw_name)
+        declared_size = meta.get("size")
+        if declared_size is not None:
+            try:
+                if int(declared_size) > max_bytes:
+                    limit_mb = max_bytes / (1024 * 1024)
+                    raise ValueError(
+                        f"File '{safe_name}' ({declared_size} bytes) exceeds the {limit_mb:.1f} MB limit."
+                    )
+            except (TypeError, ValueError) as exc:
+                if "exceeds" in str(exc):
+                    raise
+
+        media_resp = await self._request_drive(
+            "GET",
+            f"{_DRIVE_FILES_URL}/{cleaned_id}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+        )
+        if media_resp.status_code >= 400:
+            raise GoogleDriveError(
+                f"Gagal mengunduh file Google Drive ({_extract_drive_error_message(media_resp)})."
+            )
+        raw_bytes = media_resp.content
+        if len(raw_bytes) > max_bytes:
+            limit_mb = max_bytes / (1024 * 1024)
+            raise ValueError(
+                f"File '{safe_name}' ({len(raw_bytes)} bytes) exceeds the {limit_mb:.1f} MB limit."
+            )
+        return safe_name, raw_bytes

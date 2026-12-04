@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ipaddress
 import json
 import os
 import re
+import socket
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -178,6 +180,49 @@ def is_allowed_stmik_url(url: str) -> bool:
         return False
     host = extract_hostname(url)
     return host == "stmik-mi.ac.id" or host.endswith(".stmik-mi.ac.id")
+
+
+def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_public_https_url(url: str) -> str:
+    """Validate that url is a public HTTPS URL and does not target private/loopback networks."""
+    cleaned = url.strip()
+    if not is_valid_https_url(cleaned):
+        raise ValueError("file_url must be a valid https:// URL without embedded credentials.")
+    host = extract_hostname(cleaned)
+    if host in {"localhost", "localhost.localdomain"} or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError(f"Blocked non-public host in file_url: {host}")
+    try:
+        ip_literal = ipaddress.ip_address(host)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        if _is_blocked_ip(ip_literal):
+            raise ValueError(f"Blocked non-public IP in file_url: {host}")
+        return cleaned
+
+    try:
+        addr_infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        addr_infos = []
+    for info in addr_infos:
+        raw_ip = info[4][0].split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_blocked_ip(resolved_ip):
+            raise ValueError(f"Blocked non-public resolved IP for file_url host: {host}")
+    return cleaned
 
 
 McpTransport = Literal["stdio", "streamable-http", "sse"]

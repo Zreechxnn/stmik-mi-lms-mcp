@@ -442,37 +442,65 @@ async def lms_submit_assignment(
     kelas_id: Annotated[int, Field(gt=0, description="Class ID (tugas.kelas_id).")],
     sesi_id: Annotated[int, Field(gt=0, description="Session ID (tugas.sesi_id).")],
     jenis_tugas: Annotated[
-        str,
-        Field(description="Submission mode from LMS: 'upload' or 'link'."),
-    ],
+        Literal["upload", "link"] | None,
+        Field(
+            description=(
+                "Submission mode ('upload' or 'link'). Optional: auto-inferred as 'upload' when a file "
+                "source is provided or 'link' when link_tugas is provided."
+            )
+        ),
+    ] = None,
     link_tugas: Annotated[
         str | None,
-        Field(description="Resource URL when jenis_tugas is 'link'."),
+        Field(description="Resource URL when submitting a link."),
     ] = None,
     file_path: Annotated[
         str | None,
-        Field(description="Local file path when jenis_tugas is 'upload' (stdio mode; restricted in remote HTTP mode)."),
+        Field(description="Local file path when uploading (stdio mode; restricted in remote HTTP mode)."),
     ] = None,
     file_base64: Annotated[
         str | None,
-        Field(description="Base64-encoded file content when jenis_tugas is 'upload' (pdf/doc/docx/xls/xlsx/ppt/pptx, max 3MB)."),
+        Field(
+            description=(
+                "Base64-encoded file content when uploading (pdf/doc/docx/xls/xlsx/ppt/pptx, max 3MB). "
+                "In remote HTTP mode, prefer file_url, drive_file_id, or call without file bytes to get a direct upload_url."
+            )
+        ),
     ] = None,
     file_name: Annotated[
         str | None,
-        Field(description="Filename (e.g. 'tugas.pdf') when providing file_base64."),
+        Field(description="Filename (e.g. 'tugas.pdf') when providing file_base64 or overriding file_url name."),
+    ] = None,
+    file_url: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Public HTTPS URL (or Google Drive share URL) to fetch the assignment file from "
+                "(pdf/doc/docx/xls/xlsx/ppt/pptx, max 3MB) and upload directly to LMS."
+            )
+        ),
+    ] = None,
+    drive_file_id: Annotated[
+        str | None,
+        Field(description="Google Drive file ID to fetch and upload directly to LMS (max 3MB)."),
     ] = None,
 ) -> dict[str, Any]:
-    """MUTATION: Submit a student assignment (file upload or link) to /assignment_tugas."""
-    return await (await _resolve_toolkit()).submit_assignment(
-        tugas_id=tugas_id,
-        kelas_id=kelas_id,
-        sesi_id=sesi_id,
-        jenis_tugas=jenis_tugas,
-        link_tugas=link_tugas,
-        file_path=file_path,
-        file_base64=file_base64,
-        file_name=file_name,
-    )
+    """MUTATION: Submit a student assignment (file upload or link) to /assignment_tugas. In remote HTTP mode, if no file source is provided, returns a one-click upload_url and api_upload_endpoint."""
+    try:
+        return await (await _resolve_toolkit()).submit_assignment(
+            tugas_id=tugas_id,
+            kelas_id=kelas_id,
+            sesi_id=sesi_id,
+            jenis_tugas=jenis_tugas,
+            link_tugas=link_tugas,
+            file_path=file_path,
+            file_base64=file_base64,
+            file_name=file_name,
+            file_url=file_url,
+            drive_file_id=drive_file_id,
+        )
+    except (LmsError, GoogleDriveError, ValueError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(annotations=_IDEMPOTENT_WRITE_TOOL)

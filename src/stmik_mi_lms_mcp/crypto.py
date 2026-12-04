@@ -123,3 +123,19 @@ class SecretBox:
         if int(payload.get("exp") or 0) < int(time.time()):
             return None
         return payload
+
+    def sign_upload_token(self, payload: dict[str, Any], *, ttl_seconds: int = 900) -> str:
+        """Create an encrypted, expiring upload token for /assignment-upload."""
+        now = int(time.time())
+        body = {**payload, "iat": now, "exp": now + ttl_seconds}
+        return self.encrypt_json(body, aad="assignment-upload-token:v1")
+
+    def verify_upload_token(self, token: str) -> dict[str, Any] | None:
+        """Decrypt and validate expiry of an assignment upload token."""
+        try:
+            payload = self.decrypt_json(token, aad="assignment-upload-token:v1")
+        except (ValueError, zlib.error, UnicodeDecodeError):
+            return None
+        if int(payload.get("exp") or 0) < int(time.time()):
+            return None
+        return payload

@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import binascii
 import hmac
+import html
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -41,11 +43,13 @@ from starlette.middleware import Middleware
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route, request_response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .config import Settings
+from .client import LmsError
+from .config import ALLOWED_ASSIGNMENT_EXTENSIONS, DEFAULT_MAX_ASSIGNMENT_BYTES, Settings
+from .crypto import SecretBox
 from .db import AppDatabase, PostgresDatabase
 from .oauth_provider import (
     DEFAULT_OAUTH_SCOPES,
@@ -88,7 +92,7 @@ class BearerTokenAuthMiddleware:
         app: ASGIApp,
         *,
         expected_token: str,
-        public_paths: tuple[str, ...] = ("/", "/health"),
+        public_paths: tuple[str, ...] = ("/", "/health", "/assignment-upload"),
     ) -> None:
         if not expected_token:
             raise ValueError("expected_token must be a non-empty string.")
@@ -304,6 +308,253 @@ def _wrap_cors_mcp(app: ASGIApp, settings: Settings) -> ASGIApp:
     )
 
 
+ASSIGNMENT_UPLOAD_PORTAL_PATH = "/assignment-upload"
+ASSIGNMENT_UPLOAD_API_PATH = "/api/assignments/upload"
+_UPLOAD_CSRF_COOKIE = "stmik_upload_csrf"
+
+
+async def _read_upload_form_file(upload_file: Any, *, max_bytes: int) -> tuple[str, bytes]:
+    if upload_file is None or not hasattr(upload_file, "read"):
+        raise ValueError("Field 'file_tugas' (file) wajib disertakan.")
+    filename = str(getattr(upload_file, "filename", "") or "").strip() or "assignment.pdf"
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload_file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            limit_mb = max_bytes / (1024 * 1024)
+            raise ValueError(f"File '{filename}' melebihi batas unggah {limit_mb:.1f} MB.")
+        chunks.append(chunk)
+    raw = b"".join(chunks)
+    if not raw:
+        raise ValueError(f"File '{filename}' kosong.")
+    return filename, raw
+
+
+def _render_assignment_upload_html(
+    *,
+    token: str = "",
+    csrf_token: str = "",
+    tugas_id: int | None = None,
+    kelas_id: int | None = None,
+    sesi_id: int | None = None,
+    error_message: str | None = None,
+    success_message: str | None = None,
+) -> str:
+    allowed_str = ", ".join(sorted(ALLOWED_ASSIGNMENT_EXTENSIONS))
+    status_block = ""
+    if error_message:
+        status_block = (
+            f'<div class="alert alert-error" role="alert">{html.escape(error_message)}</div>'
+        )
+    elif success_message:
+        status_block = (
+            f'<div class="alert alert-success" role="status">{html.escape(success_message)}</div>'
+        )
+
+    form_block = ""
+    if not success_message and token and tugas_id and kelas_id and sesi_id:
+        form_block = f"""
+        <div class="meta">
+          <span>Kelas ID: <strong>{kelas_id}</strong></span>
+          <span>Sesi ID: <strong>{sesi_id}</strong></span>
+          <span>Tugas ID: <strong>{tugas_id}</strong></span>
+        </div>
+        <form method="post" action="{ASSIGNMENT_UPLOAD_PORTAL_PATH}" enctype="multipart/form-data">
+          <input type="hidden" name="t" value="{html.escape(token)}" />
+          <input type="hidden" name="csrf" value="{html.escape(csrf_token)}" />
+          <label class="dropzone" for="file_tugas">
+            <span class="dz-title">Pilih atau letakkan file tugas di sini</span>
+            <span class="dz-sub">Format: {html.escape(allowed_str)} &bull; Maks 3 MB</span>
+            <input id="file_tugas" name="file_tugas" type="file" accept="{html.escape(allowed_str)}" required />
+          </label>
+          <button type="submit" class="btn">Upload Langsung ke LMS</button>
+        </form>
+        """
+
+    return f"""<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Upload Tugas LMS &mdash; STMIK-MI</title>
+  <style>
+    :root {{ color-scheme: light dark; --bg: #f8fafc; --card: #ffffff; --fg: #0f172a; --muted: #475569; --border: #cbd5e1; --accent: #0f766e; --accent-hover: #115e59; }}
+    @media (prefers-color-scheme: dark) {{
+      :root {{ --bg: #0f172a; --card: #1e293b; --fg: #f8fafc; --muted: #94a3b8; --border: #334155; --accent: #14b8a6; --accent-hover: #0d9488; }}
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; font-family: system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); min-height: 100vh; display: grid; place-items: center; padding: 16px; }}
+    .card {{ width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 24px; }}
+    h1 {{ margin: 0 0 8px; font-size: 1.25rem; }}
+    p.lead {{ margin: 0 0 16px; color: var(--muted); font-size: 0.92rem; }}
+    .meta {{ display: flex; flex-wrap: wrap; gap: 10px; font-size: 0.85rem; color: var(--muted); margin-bottom: 16px; }}
+    .meta span {{ background: rgba(148,163,184,0.14); padding: 4px 8px; border-radius: 6px; }}
+    .dropzone {{ display: flex; flex-direction: column; gap: 8px; border: 2px dashed var(--border); border-radius: 10px; padding: 20px; text-align: center; cursor: pointer; margin-bottom: 16px; }}
+    .dropzone:focus-within {{ border-color: var(--accent); }}
+    .dz-title {{ font-weight: 600; font-size: 0.95rem; }}
+    .dz-sub {{ font-size: 0.82rem; color: var(--muted); }}
+    input[type="file"] {{ margin-top: 6px; font-size: 0.88rem; }}
+    .btn {{ width: 100%; padding: 11px 16px; border: 0; border-radius: 8px; background: var(--accent); color: #ffffff; font-weight: 600; font-size: 0.95rem; cursor: pointer; }}
+    .btn:hover {{ background: var(--accent-hover); }}
+    .alert {{ padding: 12px 14px; border-radius: 8px; margin-bottom: 16px; font-size: 0.9rem; }}
+    .alert-error {{ background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }}
+    .alert-success {{ background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; }}
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Upload Tugas ke LMS</h1>
+    <p class="lead">File yang kamu pilih akan langsung dikirim ke STMIK-MI LMS.</p>
+    {status_block}
+    {form_block}
+  </main>
+</body>
+</html>"""
+
+
+def _build_assignment_upload_handlers(
+    settings: Settings,
+    manager: ToolkitManager,
+) -> tuple[Any, Any, Any]:
+    def _verify_token(raw_token: str) -> dict[str, Any] | None:
+        secret = settings.effective_encryption_secret
+        if not secret or len(secret.strip()) < 16 or not raw_token:
+            return None
+        return SecretBox(secret).verify_upload_token(raw_token)
+
+    async def handle_api_assignment_upload(request: Request) -> Response:
+        try:
+            form = await request.form()
+            tugas_id = int(str(form.get("tugas_id") or "0"))
+            kelas_id = int(str(form.get("kelas_id") or "0"))
+            sesi_id = int(str(form.get("sesi_id") or "0"))
+            if tugas_id <= 0 or kelas_id <= 0 or sesi_id <= 0:
+                return JSONResponse(
+                    {"error": "tugas_id, kelas_id, and sesi_id must be positive integers."},
+                    status_code=400,
+                )
+            filename, raw_bytes = await _read_upload_form_file(
+                form.get("file_tugas"),
+                max_bytes=DEFAULT_MAX_ASSIGNMENT_BYTES,
+            )
+            toolkit = await manager.get_current_toolkit()
+            result = await toolkit.submit_assignment(
+                tugas_id=tugas_id,
+                kelas_id=kelas_id,
+                sesi_id=sesi_id,
+                jenis_tugas="upload",
+                file_bytes=raw_bytes,
+                file_name=filename,
+            )
+            return JSONResponse({"ok": True, "filename": filename, "result": result})
+        except (ValueError, LmsError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def handle_portal_get(request: Request) -> Response:
+        raw_token = str(request.query_params.get("t") or "").strip()
+        payload = _verify_token(raw_token)
+        if payload is None:
+            return HTMLResponse(
+                _render_assignment_upload_html(
+                    error_message="Tautan upload tidak valid atau sudah kedaluwarsa. Minta AI agent membuat tautan baru."
+                ),
+                status_code=400,
+            )
+        csrf_token = secrets.token_urlsafe(24)
+        resp = HTMLResponse(
+            _render_assignment_upload_html(
+                token=raw_token,
+                csrf_token=csrf_token,
+                tugas_id=int(payload["tugas_id"]),
+                kelas_id=int(payload["kelas_id"]),
+                sesi_id=int(payload["sesi_id"]),
+            )
+        )
+        resp.set_cookie(
+            _UPLOAD_CSRF_COOKIE,
+            csrf_token,
+            httponly=True,
+            samesite="lax",
+            secure=request.url.scheme == "https",
+            path=ASSIGNMENT_UPLOAD_PORTAL_PATH,
+            max_age=900,
+        )
+        return resp
+
+    async def handle_portal_post(request: Request) -> Response:
+        form = await request.form()
+        raw_token = str(form.get("t") or "").strip()
+        payload = _verify_token(raw_token)
+        if payload is None:
+            return HTMLResponse(
+                _render_assignment_upload_html(
+                    error_message="Tautan upload tidak valid atau sudah kedaluwarsa. Minta AI agent membuat tautan baru."
+                ),
+                status_code=400,
+            )
+
+        tugas_id = int(payload["tugas_id"])
+        kelas_id = int(payload["kelas_id"])
+        sesi_id = int(payload["sesi_id"])
+        user_id = int(payload.get("user_id") or 0)
+        csrf_form = str(form.get("csrf") or "")
+        csrf_cookie = str(request.cookies.get(_UPLOAD_CSRF_COOKIE) or "")
+        if not csrf_form or not csrf_cookie or not hmac.compare_digest(csrf_form, csrf_cookie):
+            return HTMLResponse(
+                _render_assignment_upload_html(
+                    token=raw_token,
+                    csrf_token=csrf_cookie or secrets.token_urlsafe(24),
+                    tugas_id=tugas_id,
+                    kelas_id=kelas_id,
+                    sesi_id=sesi_id,
+                    error_message="Verifikasi CSRF gagal. Muat ulang halaman lalu coba lagi.",
+                ),
+                status_code=403,
+            )
+
+        try:
+            filename, raw_bytes = await _read_upload_form_file(
+                form.get("file_tugas"),
+                max_bytes=DEFAULT_MAX_ASSIGNMENT_BYTES,
+            )
+            toolkit = await manager.get_toolkit_for_user_id(user_id, remote_http_mode=True)
+            result = await toolkit.submit_assignment(
+                tugas_id=tugas_id,
+                kelas_id=kelas_id,
+                sesi_id=sesi_id,
+                jenis_tugas="upload",
+                file_bytes=raw_bytes,
+                file_name=filename,
+            )
+            flash = result.get("flash") if isinstance(result, dict) else {}
+            flash_msg = (
+                flash.get("success") if isinstance(flash, dict) else None
+            ) or f"File '{filename}' berhasil diupload ke LMS."
+            resp = HTMLResponse(
+                _render_assignment_upload_html(success_message=str(flash_msg))
+            )
+            resp.delete_cookie(_UPLOAD_CSRF_COOKIE, path=ASSIGNMENT_UPLOAD_PORTAL_PATH)
+            return resp
+        except (ValueError, LmsError, PermissionError) as exc:
+            return HTMLResponse(
+                _render_assignment_upload_html(
+                    token=raw_token,
+                    csrf_token=csrf_form,
+                    tugas_id=tugas_id,
+                    kelas_id=kelas_id,
+                    sesi_id=sesi_id,
+                    error_message=str(exc),
+                ),
+                status_code=400,
+            )
+
+    return handle_api_assignment_upload, handle_portal_get, handle_portal_post
+
+
 def _protect_transport_routes(
     routes: list[BaseRoute],
     settings: Settings,
@@ -464,6 +715,9 @@ def _build_oauth_http_app(
             resource_name="STMIK-MI LMS & SIAKAD MCP",
         )
     )
+    handle_api_upload, handle_portal_get, handle_portal_post = _build_assignment_upload_handlers(
+        settings, manager
+    )
     extra_routes: list[BaseRoute] = [
         Route(
             "/.well-known/oauth-protected-resource",
@@ -484,6 +738,28 @@ def _build_oauth_http_app(
             LMS_LINK_PATH,
             endpoint=provider.handle_lms_link_post,
             methods=["POST"],
+        ),
+        Route(
+            ASSIGNMENT_UPLOAD_PORTAL_PATH,
+            endpoint=handle_portal_get,
+            methods=["GET"],
+        ),
+        Route(
+            ASSIGNMENT_UPLOAD_PORTAL_PATH,
+            endpoint=handle_portal_post,
+            methods=["POST"],
+        ),
+        Route(
+            ASSIGNMENT_UPLOAD_API_PATH,
+            endpoint=_wrap_cors_mcp(
+                RequireAuthMiddleware(
+                    request_response(handle_api_upload),
+                    [],
+                    resource_metadata_url,
+                ),
+                settings,
+            ),
+            methods=["POST", "OPTIONS"],
         ),
     ]
 
@@ -576,6 +852,16 @@ def build_http_app(
                     await resolved_db.close()
 
     app.router.lifespan_context = _non_oauth_lifespan
+    handle_api_upload, handle_portal_get, handle_portal_post = _build_assignment_upload_handlers(
+        settings, manager
+    )
+    app.router.routes.extend(
+        [
+            Route(ASSIGNMENT_UPLOAD_PORTAL_PATH, endpoint=handle_portal_get, methods=["GET"]),
+            Route(ASSIGNMENT_UPLOAD_PORTAL_PATH, endpoint=handle_portal_post, methods=["POST"]),
+            Route(ASSIGNMENT_UPLOAD_API_PATH, endpoint=handle_api_upload, methods=["POST"]),
+        ]
+    )
     wrapped_app: ASGIApp = ToolkitManagerMiddleware(app, manager)
     if settings.mcp_auth_token:
         return BearerTokenAuthMiddleware(wrapped_app, expected_token=settings.mcp_auth_token)

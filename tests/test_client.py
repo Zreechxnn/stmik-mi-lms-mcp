@@ -296,6 +296,17 @@ async def test_submit_assignment_validation_and_requests(tmp_path: Path) -> None
     )
     assert res_upload["flash"]["success"] == "Tugas berhasil dikumpulkan"
     assert b"tugas1.pdf" in upload_route.calls[0].request.content
+    assert b"application/pdf" in upload_route.calls[0].request.content
+
+    res_inferred = await client.submit_assignment(
+        tugas_id=1,
+        kelas_id=2,
+        sesi_id=3,
+        file_bytes=b"%PDF-1.4 inferred",
+        file_name="inferred.pdf",
+    )
+    assert res_inferred["flash"]["success"] == "Tugas berhasil dikumpulkan"
+    assert b"inferred.pdf" in upload_route.calls[1].request.content
 
     res_link = await client.submit_assignment(
         tugas_id=1,
@@ -305,7 +316,7 @@ async def test_submit_assignment_validation_and_requests(tmp_path: Path) -> None
         link_tugas="https://drive.google.com/file/d/abc",
     )
     assert res_link["flash"]["success"] == "Tugas berhasil dikumpulkan"
-    sent_json = json.loads(upload_route.calls[1].request.content.decode("utf-8"))
+    sent_json = json.loads(upload_route.calls[2].request.content.decode("utf-8"))
     assert sent_json["tugas_perkuliahan_id"] == 1
     assert sent_json["jenis_tugas"] == "link"
     assert sent_json["link_tugas"] == "https://drive.google.com/file/d/abc"

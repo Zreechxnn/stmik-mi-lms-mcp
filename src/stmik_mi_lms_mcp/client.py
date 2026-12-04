@@ -6,6 +6,7 @@ import asyncio
 import html
 import io
 import json
+import mimetypes
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -32,6 +33,7 @@ from .config import (
     Settings,
     decode_base64_upload,
     extract_hostname,
+    validate_upload_bytes,
     validate_upload_file,
 )
 from .session_store import (
@@ -192,22 +194,46 @@ def _rewind_upload_files(files: dict[str, Any] | None) -> None:
             handle.seek(0)
 
 
+def _guess_upload_mime(filename: str) -> str:
+    guessed, _ = mimetypes.guess_type(filename)
+    return guessed or "application/octet-stream"
+
+
 @contextmanager
 def _open_upload_stream(
     *,
     file_path: str | None = None,
     file_base64: str | None = None,
     file_name: str | None = None,
+    file_bytes: bytes | None = None,
     allowed_extensions: frozenset[str] | None,
     max_bytes: int,
     allowed_upload_dir: Path | None,
 ) -> Iterator[tuple[str, Any]]:
     has_path = bool(file_path and file_path.strip())
     has_b64 = bool(file_base64 and file_base64.strip())
-    if has_path and has_b64:
-        raise LmsValidationError("Provide either file_path or file_base64, not both.")
-    if not has_path and not has_b64:
+    has_bytes = file_bytes is not None
+    if sum([has_path, has_b64, has_bytes]) > 1:
+        raise LmsValidationError("Provide only one of file_path, file_base64, or file_bytes.")
+    if not has_path and not has_b64 and not has_bytes:
         raise LmsValidationError("A file upload (file_path or file_base64 + file_name) is required.")
+
+    if has_bytes:
+        assert file_bytes is not None
+        if not file_name or not file_name.strip():
+            raise LmsValidationError("file_name is required when providing file_bytes.")
+        safe_name, raw_bytes = validate_upload_bytes(
+            file_bytes,
+            file_name,
+            allowed_extensions=allowed_extensions,
+            max_bytes=max_bytes,
+        )
+        stream = io.BytesIO(raw_bytes)
+        try:
+            yield (safe_name, stream)
+        finally:
+            stream.close()
+        return
 
     if has_b64:
         assert file_base64 is not None
@@ -1284,14 +1310,29 @@ class LmsClient(_BaseInertiaClient):
         tugas_id: int,
         kelas_id: int,
         sesi_id: int,
-        jenis_tugas: str,
+        jenis_tugas: str | None = None,
         link_tugas: str | None = None,
         file_path: str | None = None,
         file_base64: str | None = None,
         file_name: str | None = None,
+        file_bytes: bytes | None = None,
     ) -> dict[str, Any]:
         """Submit an assignment via link or multipart file upload to /assignment_tugas."""
-        mode = jenis_tugas.strip().lower()
+        if jenis_tugas and jenis_tugas.strip():
+            mode = jenis_tugas.strip().lower()
+        elif (
+            (file_path and file_path.strip())
+            or (file_base64 and file_base64.strip())
+            or file_bytes is not None
+        ):
+            mode = "upload"
+        elif link_tugas and link_tugas.strip():
+            mode = "link"
+        else:
+            raise LmsValidationError(
+                "jenis_tugas ('upload' or 'link') or a file/link payload is required."
+            )
+
         base_fields = {
             "tugas_perkuliahan_id": str(tugas_id),
             "kelas_id": str(kelas_id),
@@ -1303,6 +1344,7 @@ class LmsClient(_BaseInertiaClient):
                 file_path=file_path,
                 file_base64=file_base64,
                 file_name=file_name,
+                file_bytes=file_bytes,
                 allowed_extensions=ALLOWED_ASSIGNMENT_EXTENSIONS,
                 max_bytes=DEFAULT_MAX_ASSIGNMENT_BYTES,
                 allowed_upload_dir=self.allowed_upload_dir,
@@ -1310,7 +1352,7 @@ class LmsClient(_BaseInertiaClient):
                 return await self.post_inertia(
                     "/assignment_tugas",
                     data={**base_fields, "link_tugas": ""},
-                    files={"file_tugas": (upload_name, handle)},
+                    files={"file_tugas": (upload_name, handle, _guess_upload_mime(upload_name))},
                 )
         if mode == "link":
             cleaned_link = (link_tugas or "").strip()

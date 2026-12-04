@@ -422,6 +422,91 @@ async def test_lms_link_form_verification_retry_and_multi_user_isolation(
             assert ok_b64["structuredContent"]["flash"]["success"] == "Uploaded B64"
             assert b"tugas_alice.pdf" in assign_route.calls[0].request.content
 
+            # Remote HTTP file_url upload + SSRF guard
+            ssrf_blocked = _call_mcp_tool(
+                client,
+                tok_a,
+                "lms_submit_assignment",
+                {
+                    "tugas_id": 1,
+                    "kelas_id": 2,
+                    "sesi_id": 3,
+                    "file_url": "https://127.0.0.1/secret.pdf",
+                },
+            )
+            assert ssrf_blocked["isError"] is True
+
+            mock.get("https://files.example.org/tugas_url.pdf").mock(
+                return_value=httpx.Response(
+                    200,
+                    content=b"%PDF-1.4\nfrom-url",
+                    headers={"Content-Type": "application/pdf"},
+                )
+            )
+            ok_url = _call_mcp_tool(
+                client,
+                tok_a,
+                "lms_submit_assignment",
+                {
+                    "tugas_id": 1,
+                    "kelas_id": 2,
+                    "sesi_id": 3,
+                    "file_url": "https://files.example.org/tugas_url.pdf",
+                },
+            )
+            assert ok_url["isError"] is False
+            assert b"tugas_url.pdf" in assign_route.calls[1].request.content
+
+            # Calling without file bytes in remote HTTP mode returns signed upload_url + api_upload_endpoint
+            awaiting = _call_mcp_tool(
+                client,
+                tok_a,
+                "lms_submit_assignment",
+                {
+                    "tugas_id": 1,
+                    "kelas_id": 2,
+                    "sesi_id": 3,
+                },
+            )
+            assert awaiting["isError"] is False
+            awaiting_data = awaiting["structuredContent"]
+            assert awaiting_data["status"] == "awaiting_file"
+            upload_path = awaiting_data["upload_url"].replace("https://lms-mcp.example.com", "")
+
+            # Portal GET + POST with CSRF cookie
+            portal_get = client.get(upload_path)
+            assert portal_get.status_code == 200
+            csrf_match = re.search(r'name="csrf"\s+value="([^"]+)"', portal_get.text)
+            assert csrf_match is not None
+            token_match = re.search(r'name="t"\s+value="([^"]+)"', portal_get.text)
+            assert token_match is not None
+
+            portal_post = client.post(
+                "/assignment-upload",
+                data={"t": token_match.group(1), "csrf": csrf_match.group(1)},
+                files={"file_tugas": ("portal_tugas.pdf", b"%PDF-1.4\nportal", "application/pdf")},
+            )
+            assert portal_post.status_code == 200
+            assert b"portal_tugas.pdf" in assign_route.calls[2].request.content
+
+            # Direct authenticated multipart API upload (/api/assignments/upload)
+            api_unauth = client.post(
+                "/api/assignments/upload",
+                data={"tugas_id": "1", "kelas_id": "2", "sesi_id": "3"},
+                files={"file_tugas": ("api_tugas.pdf", b"%PDF-1.4\napi", "application/pdf")},
+            )
+            assert api_unauth.status_code == 401
+
+            api_ok = client.post(
+                "/api/assignments/upload",
+                headers={"Authorization": f"Bearer {tok_a}"},
+                data={"tugas_id": "1", "kelas_id": "2", "sesi_id": "3"},
+                files={"file_tugas": ("api_tugas.pdf", b"%PDF-1.4\napi", "application/pdf")},
+            )
+            assert api_ok.status_code == 200
+            assert api_ok.json()["ok"] is True
+            assert b"api_tugas.pdf" in assign_route.calls[3].request.content
+
             # Per-user isolated Google Drive subfolder downloads (zero local disk write, no /downloads route)
             drive_folders: dict[str, str] = {}
             drive_files: dict[str, dict] = {}
