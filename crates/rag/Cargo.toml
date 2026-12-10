@@ -1,0 +1,23 @@
+[package]
+name = "rag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+calamine.workspace = true
+domain = { path = "../domain" }
+hex.workspace = true
+lopdf.workspace = true
+pdf-extract.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true

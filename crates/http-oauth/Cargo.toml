@@ -1,0 +1,32 @@
+[package]
+name = "http-oauth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+config = { path = "../config" }
+crypto = { path = "../crypto" }
+domain = { path = "../domain" }
+http.workspace = true
+mcp-server = { path = "../mcp-server" }
+reqwest.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+storage = { path = "../storage" }
+subtle.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+url.workspace = true
+urlencoding.workspace = true
+uuid.workspace = true

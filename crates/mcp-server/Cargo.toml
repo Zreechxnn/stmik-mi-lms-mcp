@@ -1,0 +1,24 @@
+[package]
+name = "mcp-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+config = { path = "../config" }
+domain = { path = "../domain" }
+portal-client = { path = "../portal-client" }
+rag = { path = "../rag" }
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+storage = { path = "../storage" }
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true

@@ -1,46 +1,42 @@
-FROM python:3.12-slim AS builder
-
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy
-
+FROM rust:1.99-slim AS chef
+RUN cargo install cargo-chef
 WORKDIR /app
 
-RUN pip install --no-cache-dir uv==0.12.15
-
-COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-install-project
-
-COPY README.md ./
+FROM chef AS planner
+COPY Cargo.toml ./
+COPY crates ./crates
+COPY api ./api
 COPY migrations ./migrations
-COPY src ./src
-RUN uv sync --frozen --no-dev --no-editable
+RUN cargo chef prepare --recipe-path recipe.json
 
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+COPY Cargo.toml ./
+COPY crates ./crates
+COPY api ./api
+COPY migrations ./migrations
+RUN cargo build --release --bin stmik-mi-lms-mcp
 
-FROM python:3.12-slim
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system appuser \
+    && useradd --system --gid appuser --create-home appuser \
+    && mkdir -p /data/downloads \
+    && chown -R appuser:appuser /data
 
-ENV PYTHONUNBUFFERED=1 \
-    PATH="/app/.venv/bin:$PATH" \
-    MCP_TRANSPORT=streamable-http \
+ENV MCP_TRANSPORT=streamable-http \
     MCP_HOST=0.0.0.0 \
     MCP_PATH=/mcp \
     LMS_DOWNLOAD_DIR=/data/downloads \
     LMS_SESSION_PATH=/data/session.json
 
-WORKDIR /app
-
-COPY --from=builder /app/.venv /app/.venv
-
-RUN groupadd --system appuser \
-    && useradd --system --gid appuser --create-home appuser \
-    && mkdir -p /data/downloads \
-    && chown -R appuser:appuser /app /data
-
+COPY --from=builder /app/target/release/stmik-mi-lms-mcp /usr/local/bin/stmik-mi-lms-mcp
 USER appuser
-
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["python", "-c", "import os, urllib.request; port = os.environ.get('MCP_PORT') or os.environ.get('PORT') or '8000'; urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3)"]
+    CMD sh -c 'curl -fsS "http://127.0.0.1:${MCP_PORT:-${PORT:-8000}}/health" >/dev/null'
 
 CMD ["stmik-mi-lms-mcp"]

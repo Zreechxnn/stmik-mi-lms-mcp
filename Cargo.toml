@@ -1,0 +1,110 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/domain",
+    "crates/crypto",
+    "crates/config",
+    "crates/portal-client",
+    "crates/storage",
+    "crates/rag",
+    "crates/mcp-server",
+    "crates/http-oauth",
+    "crates/cli",
+    "api",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+license = "MIT"
+authors = ["STMIK-MI LMS MCP Contributors"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+too_many_arguments = "allow"
+struct_excessive_bools = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+needless_raw_string_hashes = "allow"
+doc_markdown = "allow"
+enum_variant_names = "allow"
+map_unwrap_or = "allow"
+collapsible_if = "allow"
+unused_async = "allow"
+format_push_string = "allow"
+implicit_clone = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+manual_let_else = "allow"
+unnecessary_wraps = "allow"
+trivially_copy_pass_by_ref = "allow"
+ref_option = "allow"
+items_after_statements = "allow"
+uninlined_format_args = "allow"
+redundant_closure_for_method_calls = "allow"
+single_match_else = "allow"
+assert_is_empty = "allow"
+default_trait_access = "allow"
+needless_pass_by_value = "allow"
+unused_self = "allow"
+assigning_clones = "allow"
+case_sensitive_file_extension_comparisons = "allow"
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["json", "macros", "multipart"] }
+base64 = "0.22"
+bytes = "1"
+calamine = "0.40"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dotenvy = "0.15"
+fantoccini = "0.21"
+flate2 = "1"
+futures = "0.3"
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+lopdf = "0.35"
+mime_guess = "2"
+pdf-extract = "0.8"
+quick-xml = "0.37"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "cookies", "rustls-tls", "stream"] }
+rmcp = { version = "3.13", features = ["server", "transport-io", "transport-streamable-http-server"] }
+schemars = "1"
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "sqlite", "chrono", "json"] }
+subtle = "2.6"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = { version = "2", features = ["serde"] }
+urlencoding = "2"
+uuid = { version = "1", features = ["v4"] }
+vercel_runtime = "2.4"
+wiremock = "0.6"
+zip = { version = "2", default-features = false, features = ["deflate"] }

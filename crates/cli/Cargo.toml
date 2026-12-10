@@ -1,0 +1,26 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stmik-mi-lms-mcp"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+config = { path = "../config" }
+crypto = { path = "../crypto" }
+domain = { path = "../domain" }
+http-oauth = { path = "../http-oauth" }
+mcp-server = { path = "../mcp-server" }
+rmcp.workspace = true
+storage = { path = "../storage" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

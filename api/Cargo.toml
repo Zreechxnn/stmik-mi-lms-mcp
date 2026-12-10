@@ -1,0 +1,25 @@
+[package]
+name = "vercel-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mcp"
+path = "mcp.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+config = { path = "../crates/config" }
+crypto = { path = "../crates/crypto" }
+domain = { path = "../crates/domain" }
+http-body-util.workspace = true
+http-oauth = { path = "../crates/http-oauth" }
+mcp-server = { path = "../crates/mcp-server" }
+storage = { path = "../crates/storage" }
+tokio.workspace = true
+tower.workspace = true
+vercel_runtime.workspace = true

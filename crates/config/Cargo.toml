@@ -1,0 +1,16 @@
+[package]
+name = "config"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+domain = { path = "../domain" }
+dotenvy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
