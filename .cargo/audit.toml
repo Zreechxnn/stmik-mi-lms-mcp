@@ -1,0 +1,9 @@
+[advisories]
+ignore = [
+    # cookie 0.16.2 via webdriver 0.54.0 -> fantoccini 0.22.2; only affects PrivateJar across fork()
+    "RUSTSEC-2026-0594",
+    # libsqlite3-sys 0.30.1 via sqlx-sqlite 0.8.6; sqlx 0.8.x has no >=0.39.0 release and only affects untrusted local -wal files
+    "RUSTSEC-2026-0459",
+    # rsa 0.9.10 inactive transitive dependency in Cargo.lock (sqlx ecosystem); >=0.10.0 not yet adopted by sqlx 0.8
+    "RUSTSEC-2023-0071",
+]

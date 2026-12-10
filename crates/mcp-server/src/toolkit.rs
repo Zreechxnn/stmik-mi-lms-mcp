@@ -24,7 +24,10 @@ const CHUNK_SIZE: usize = 900;
 const CHUNK_OVERLAP: usize = 160;
 const SETTINGS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
-pub type RagProviders = (Option<Arc<dyn EmbeddingProvider>>, Option<Arc<dyn OcrProvider>>);
+pub type RagProviders = (
+    Option<Arc<dyn EmbeddingProvider>>,
+    Option<Arc<dyn OcrProvider>>,
+);
 
 pub struct LmsToolkit {
     pub user_id: i64,

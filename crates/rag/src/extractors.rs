@@ -125,14 +125,17 @@ fn extract_docx(bytes: &[u8]) -> Result<ExtractedDocument> {
         let mut file = archive
             .by_index(idx)
             .map_err(|e| AppError::Validation(format!("DOCX entry error: {e}")))?;
-        let name = file.name().to_owned();
+        let Ok(raw_name) = file.name() else {
+            continue;
+        };
+        let name = raw_name.into_owned();
         if name == "word/document.xml"
             || name.starts_with("word/header")
             || name.starts_with("word/footer")
         {
             let mut xml = String::new();
             let _ = file.read_to_string(&mut xml);
-            let text = collect_xml_text(&xml, b"w:t", b"w:p");
+            let text = collect_xml_text(&xml, "w:t", "w:p");
             if !text.is_empty() {
                 out.push(text);
             }
@@ -153,12 +156,14 @@ fn extract_pptx(bytes: &[u8]) -> Result<ExtractedDocument> {
     let mut slide_names = Vec::new();
     for idx in 0..archive.len() {
         if let Ok(file) = archive.by_index(idx) {
-            let name = file.name().to_owned();
-            if (name.starts_with("ppt/slides/slide")
-                || name.starts_with("ppt/notesSlides/notesSlide"))
-                && name.ends_with(".xml")
-            {
-                slide_names.push(name);
+            if let Ok(raw_name) = file.name() {
+                let name = raw_name.into_owned();
+                if (name.starts_with("ppt/slides/slide")
+                    || name.starts_with("ppt/notesSlides/notesSlide"))
+                    && name.ends_with(".xml")
+                {
+                    slide_names.push(name);
+                }
             }
         }
     }
@@ -169,7 +174,7 @@ fn extract_pptx(bytes: &[u8]) -> Result<ExtractedDocument> {
         if let Ok(mut file) = archive.by_name(name) {
             let mut xml = String::new();
             let _ = file.read_to_string(&mut xml);
-            let text = collect_xml_text(&xml, b"a:t", b"a:p");
+            let text = collect_xml_text(&xml, "a:t", "a:p");
             if !text.is_empty() {
                 sections.push(format!("[{name}]\n{text}"));
             }
@@ -217,7 +222,7 @@ fn extract_xlsx(bytes: &[u8]) -> Result<ExtractedDocument> {
     })
 }
 
-fn collect_xml_text(xml: &str, text_tag: &[u8], para_tag: &[u8]) -> String {
+fn collect_xml_text(xml: &str, text_tag: &str, para_tag: &str) -> String {
     let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut in_text = false;
@@ -233,9 +238,7 @@ fn collect_xml_text(xml: &str, text_tag: &[u8], para_tag: &[u8]) -> String {
                 }
             }
             Ok(Event::Text(t)) if in_text => {
-                if let Ok(decoded) = t.unescape() {
-                    buf.push_str(&decoded);
-                }
+                buf.push_str(&t.xml_content(quick_xml::XmlVersion::default()));
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}

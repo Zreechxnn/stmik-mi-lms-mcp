@@ -442,16 +442,14 @@ async fn handle_google_callback(
         }
     }
 
-    match oauth
-        .issue_auth_code(
-            user.id,
-            &user.oauth_email,
-            &pending.client_id,
-            &pending.redirect_uri,
-            &pending.code_challenge,
-            &pending.scope,
-        )
-    {
+    match oauth.issue_auth_code(
+        user.id,
+        &user.oauth_email,
+        &pending.client_id,
+        &pending.redirect_uri,
+        &pending.code_challenge,
+        &pending.scope,
+    ) {
         Ok(code) => redirect_with_code(&pending.redirect_uri, &code, pending.state.as_deref()),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -534,16 +532,14 @@ async fn handle_lms_link_post(
         }
     }
 
-    match oauth
-        .issue_auth_code(
-            pending.user_id,
-            &pending.email,
-            &pending.client_id,
-            &pending.redirect_uri,
-            &pending.code_challenge,
-            &pending.scope,
-        )
-    {
+    match oauth.issue_auth_code(
+        pending.user_id,
+        &pending.email,
+        &pending.client_id,
+        &pending.redirect_uri,
+        &pending.code_challenge,
+        &pending.scope,
+    ) {
         Ok(code) => redirect_with_code(&pending.redirect_uri, &code, pending.state.as_deref()),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -593,9 +589,7 @@ async fn handle_token(
                     .into_response();
             }
 
-            match oauth
-                .issue_token_pair(code.user_id, &code.email, &code.client_id, &code.scope)
-            {
+            match oauth.issue_token_pair(code.user_id, &code.email, &code.client_id, &code.scope) {
                 Ok((access, refresh, ttl)) => Json(serde_json::json!({
                     "access_token": access,
                     "token_type": "Bearer",
@@ -630,14 +624,12 @@ async fn handle_token(
             let exp_dt = DateTime::from_timestamp(claims.exp, 0).unwrap_or_else(Utc::now);
             let _ = oauth.db.revoke_jti(&claims.jti, exp_dt).await;
 
-            match oauth
-                .issue_token_pair(
-                    claims.user_id,
-                    &claims.email,
-                    &claims.client_id,
-                    &claims.scope,
-                )
-            {
+            match oauth.issue_token_pair(
+                claims.user_id,
+                &claims.email,
+                &claims.client_id,
+                &claims.scope,
+            ) {
                 Ok((access, refresh, ttl)) => Json(serde_json::json!({
                     "access_token": access,
                     "token_type": "Bearer",
