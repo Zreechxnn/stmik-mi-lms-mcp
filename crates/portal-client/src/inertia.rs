@@ -133,20 +133,24 @@ impl InertiaClient {
 
     pub async fn get_inertia(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
         self.with_reauth(|| async {
-            let resp = self
+            let mut resp = self
                 .send_same_origin(Method::GET, path, query, RequestBody::Empty, true)
                 .await?;
             if resp.status() == StatusCode::CONFLICT {
-                if let Some(loc) = resp
+                let loc = resp
                     .headers()
                     .get("x-inertia-location")
                     .and_then(|v| v.to_str().ok())
-                {
-                    let follow = self
-                        .send_same_origin(Method::GET, loc, &[], RequestBody::Empty, true)
-                        .await?;
-                    return self.parse_inertia_response(follow).await;
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.to_owned());
+                // Fetch plain HTML page to refresh X-Inertia-Version cleanly
+                let refresh_resp = self
+                    .send_same_origin(Method::GET, &loc, query, RequestBody::Empty, false)
+                    .await?;
+                if refresh_resp.status().is_success() {
+                    return self.parse_inertia_response(refresh_resp).await;
                 }
+                resp = refresh_resp;
             }
             self.parse_inertia_response(resp).await
         })
@@ -217,17 +221,17 @@ impl InertiaClient {
                     return Ok(serde_json::json!({"ok": true}));
                 }
                 if status == StatusCode::CONFLICT {
-                    if let Some(loc) = resp
+                    let loc = resp
                         .headers()
                         .get("x-inertia-location")
                         .and_then(|v| v.to_str().ok())
-                    {
-                        let page = self
-                            .send_same_origin(Method::GET, loc, &[], RequestBody::Empty, true)
-                            .await?;
-                        let parsed = self.parse_inertia_response(page).await?;
-                        return self.format_mutation_result(parsed, include_props);
-                    }
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| path.to_owned());
+                    let page = self
+                        .send_same_origin(Method::GET, &loc, &[], RequestBody::Empty, false)
+                        .await?;
+                    let parsed = self.parse_inertia_response(page).await?;
+                    return self.format_mutation_result(parsed, include_props);
                 }
                 let parsed = self.parse_inertia_response(resp).await?;
                 self.format_mutation_result(parsed, include_props)
@@ -282,10 +286,21 @@ impl InertiaClient {
         }
 
         let _ = self
-            .send_same_origin(Method::GET, "/login", &[], RequestBody::Empty, true)
+            .send_same_origin(
+                Method::GET,
+                "/sanctum/csrf-cookie",
+                &[],
+                RequestBody::Empty,
+                false,
+            )
             .await?;
 
-        let resp = self
+        let login_page_resp = self
+            .send_same_origin(Method::GET, "/login", &[], RequestBody::Empty, false)
+            .await?;
+        let _ = self.parse_inertia_response(login_page_resp).await;
+
+        let mut resp = self
             .send_same_origin(
                 Method::POST,
                 "/login",
@@ -299,19 +314,35 @@ impl InertiaClient {
             )
             .await?;
 
-        let page = if resp.status().is_redirection() {
-            let loc = resp
-                .headers()
-                .get(http::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("/gate");
-            let follow = self
-                .send_same_origin(Method::GET, loc, &[], RequestBody::Empty, true)
-                .await?;
-            self.parse_inertia_response(follow).await?
-        } else {
-            self.parse_inertia_response(resp).await?
-        };
+        for _ in 0..5 {
+            if resp.status().is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("/gate")
+                    .to_owned();
+                resp = self
+                    .send_same_origin(Method::GET, &loc, &[], RequestBody::Empty, true)
+                    .await?;
+                continue;
+            }
+            if resp.status() == StatusCode::CONFLICT {
+                let loc = resp
+                    .headers()
+                    .get("x-inertia-location")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("/gate")
+                    .to_owned();
+                resp = self
+                    .send_same_origin(Method::GET, &loc, &[], RequestBody::Empty, false)
+                    .await?;
+                continue;
+            }
+            break;
+        }
+
+        let page = self.parse_inertia_response(resp).await?;
 
         let props = page.get("props").and_then(Value::as_object);
         let user = props
