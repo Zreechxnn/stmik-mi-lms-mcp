@@ -195,6 +195,8 @@ pub struct SubmitAssignmentArgs {
     pub file_path: Option<PathBuf>,
     pub file_base64: Option<String>,
     pub file_name: Option<String>,
+    pub file_url: Option<String>,
+    pub drive_file_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -799,7 +801,7 @@ impl StmikMcpServer {
     }
 
     #[tool(
-        description = "Submit an assignment via file upload (.pdf/.doc/.docx/.xls/.xlsx/.ppt/.pptx max 3 MB) or link.",
+        description = "Submit an assignment via file upload (.pdf/.doc/.docx/.xls/.xlsx/.ppt/.pptx max 3 MB), file_url, drive_file_id, link, or interactive upload portal.",
         annotations(
             read_only_hint = false,
             idempotent_hint = true,
@@ -811,25 +813,20 @@ impl StmikMcpServer {
         Parameters(args): Parameters<SubmitAssignmentArgs>,
     ) -> Result<CallToolResult, McpError> {
         let tk = self.toolkit().await?;
-        let upload = tk
-            .upload_input(
+        ok_json(
+            tk.submit_assignment(
+                args.tugas_id,
+                args.kelas_id,
+                args.sesi_id,
+                args.jenis_tugas.as_deref(),
+                args.link_tugas.as_deref(),
                 args.file_path.as_ref(),
                 args.file_base64.as_deref(),
                 args.file_name.as_deref(),
+                args.file_url.as_deref(),
+                args.drive_file_id.as_deref(),
             )
-            .map_err(map_app_err)?;
-        ok_json(
-            tk.lms
-                .submit_assignment(
-                    args.tugas_id,
-                    args.kelas_id,
-                    args.sesi_id,
-                    args.jenis_tugas.as_deref(),
-                    args.link_tugas.as_deref(),
-                    upload,
-                    tk.sandbox_upload_dir.as_deref(),
-                )
-                .await,
+            .await,
         )
     }
 

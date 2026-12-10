@@ -196,4 +196,66 @@ impl CloudStorageProvider for GoogleDriveStorage {
             size_bytes: bytes.len(),
         })
     }
+
+    async fn download_file(&self, file_id: &str, max_bytes: usize) -> Result<(String, Vec<u8>)> {
+        let token = self.access_token().await?;
+        let meta_resp = self
+            .http
+            .get(format!("{DRIVE_FILES_URL}/{file_id}?fields=name,size"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::Storage(format!("Drive metadata failed: {e}")))?;
+        if !meta_resp.status().is_success() {
+            return Err(AppError::Storage(format!(
+                "Drive metadata HTTP {}",
+                meta_resp.status()
+            )));
+        }
+        let meta: Value = meta_resp
+            .json()
+            .await
+            .map_err(|e| AppError::Storage(format!("Invalid Drive metadata JSON: {e}")))?;
+        let name = meta
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("assignment.bin")
+            .to_owned();
+        if let Some(sz) = meta
+            .get("size")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            if sz > max_bytes {
+                return Err(AppError::Validation(format!(
+                    "Drive file exceeds max allowed size ({sz} > {max_bytes} bytes)."
+                )));
+            }
+        }
+
+        let dl_resp = self
+            .http
+            .get(format!("{DRIVE_FILES_URL}/{file_id}?alt=media"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::Storage(format!("Drive download failed: {e}")))?;
+        if !dl_resp.status().is_success() {
+            return Err(AppError::Storage(format!(
+                "Drive download HTTP {}",
+                dl_resp.status()
+            )));
+        }
+        let bytes = dl_resp
+            .bytes()
+            .await
+            .map_err(|e| AppError::Storage(format!("Drive body read failed: {e}")))?;
+        if bytes.len() > max_bytes {
+            return Err(AppError::Validation(format!(
+                "Drive file exceeds max allowed size ({} > {max_bytes} bytes).",
+                bytes.len()
+            )));
+        }
+        Ok((name, bytes.to_vec()))
+    }
 }

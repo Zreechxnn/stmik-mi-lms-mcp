@@ -166,18 +166,24 @@ impl OAuthState {
         Ok((access_tok, refresh_tok, access_ttl))
     }
 
+    pub fn derive_client_secret(&self, client_id: &str) -> Result<String, String> {
+        self.signer
+            .derive_client_secret(client_id)
+            .map_err(|e| e.to_string())
+    }
+
     pub async fn verify_access_token(&self, token: &str) -> Option<OAuthTokenClaims> {
         let claims: OAuthTokenClaims = self.signer.verify(token).ok()?;
         if claims.kind != "access" || claims.exp < Utc::now().timestamp() {
             return None;
         }
-        if self
-            .db
-            .is_jti_present("revoked", &claims.jti)
-            .await
-            .unwrap_or(true)
-        {
-            return None;
+        match self.db.is_jti_present("revoked", &claims.jti).await {
+            Ok(true) => return None,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to check revoked JTI in PostgreSQL");
+                return None;
+            }
         }
         Some(claims)
     }

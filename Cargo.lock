@@ -2075,10 +2075,12 @@ name = "mcp-server"
 version = "0.2.0"
 dependencies = [
  "config",
+ "crypto",
  "domain",
  "hex",
  "portal-client",
  "rag",
+ "reqwest",
  "rmcp",
  "schemars",
  "serde",
@@ -2088,6 +2090,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "urlencoding",
 ]
 
 [[package]]

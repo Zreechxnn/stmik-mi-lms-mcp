@@ -9,9 +9,11 @@ workspace = true
 
 [dependencies]
 config = { path = "../config" }
+crypto = { path = "../crypto" }
 domain = { path = "../domain" }
 portal-client = { path = "../portal-client" }
 rag = { path = "../rag" }
+reqwest.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -22,3 +24,4 @@ storage = { path = "../storage" }
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
+urlencoding.workspace = true

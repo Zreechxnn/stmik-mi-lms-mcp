@@ -104,6 +104,8 @@ pub trait CloudStorageProvider: Send + Sync {
         mime_type: &str,
         bytes: &[u8],
     ) -> Result<DriveUploadResult>;
+
+    async fn download_file(&self, file_id: &str, max_bytes: usize) -> Result<(String, Vec<u8>)>;
 }
 
 #[async_trait]

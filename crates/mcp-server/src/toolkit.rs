@@ -1,4 +1,5 @@
-use config::{Settings, extract_hostname, sanitize_upload_filename};
+use config::{Settings, TransportMode, extract_hostname, sanitize_upload_filename};
+use crypto::SecretBox;
 use domain::{
     AppError, BrowserSsoLauncher, CloudStorageProvider, CredentialProvider, EmbeddingProvider,
     NewRagChunk, NewRagDocument, OcrMode, OcrProvider, PortalSessionStore, RagRepository, Result,
@@ -417,6 +418,234 @@ impl LmsToolkit {
             "count": hits.len(),
             "hits": hits,
         }))
+    }
+
+    pub fn build_assignment_upload_portal_response(
+        &self,
+        tugas_id: i64,
+        kelas_id: i64,
+        sesi_id: i64,
+    ) -> Option<Value> {
+        if self.settings.mcp_transport == TransportMode::Stdio {
+            return None;
+        }
+        let secret = self.settings.effective_encryption_secret()?;
+        let sb = SecretBox::new(secret).ok()?;
+        let base_url = self
+            .settings
+            .mcp_public_url
+            .clone()
+            .unwrap_or_else(|| {
+                format!(
+                    "http://{}:{}",
+                    self.settings.mcp_host, self.settings.mcp_port
+                )
+            })
+            .trim_end_matches('/')
+            .to_owned();
+        let payload = serde_json::json!({
+            "user_id": self.user_id,
+            "user_email": self.user_email,
+            "tugas_id": tugas_id,
+            "kelas_id": kelas_id,
+            "sesi_id": sesi_id,
+        });
+        let token = sb.sign_upload_token(&payload, 900).ok()?;
+        Some(serde_json::json!({
+            "status": "upload_required",
+            "message": "File belum diterima. Gunakan upload_url atau api_upload_endpoint untuk mengunggah tugas langsung ke LMS.",
+            "upload_url": format!("{base_url}/assignment-upload?t={}", urlencoding::encode(&token)),
+            "api_upload_endpoint": format!("{base_url}/api/assignments/upload"),
+            "expires_in_seconds": 900,
+            "tugas_id": tugas_id,
+            "kelas_id": kelas_id,
+            "sesi_id": sesi_id,
+            "allowed_extensions": [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"],
+            "max_file_bytes": 3 * 1024 * 1024,
+            "instructions": "Tampilkan upload_url ke mahasiswa agar bisa memilih/drop file dan langsung diupload ke LMS.",
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_assignment(
+        &self,
+        tugas_id: i64,
+        kelas_id: i64,
+        sesi_id: i64,
+        jenis_tugas: Option<&str>,
+        link_tugas: Option<&str>,
+        file_path: Option<&PathBuf>,
+        file_base64: Option<&str>,
+        file_name: Option<&str>,
+        file_url: Option<&str>,
+        drive_file_id: Option<&str>,
+    ) -> Result<Value> {
+        const MAX_ASSIGNMENT_BYTES: usize = 3 * 1024 * 1024;
+        let has_inline = file_path.is_some() || file_base64.is_some_and(|s| !s.trim().is_empty());
+        let has_remote = file_url.is_some_and(|s| !s.trim().is_empty())
+            || drive_file_id.is_some_and(|s| !s.trim().is_empty());
+
+        let mode = jenis_tugas
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        let is_link_mode = mode.as_deref() == Some("link")
+            || (mode.is_none()
+                && !has_inline
+                && !has_remote
+                && link_tugas.is_some_and(|s| !s.trim().is_empty()));
+
+        if is_link_mode {
+            return self
+                .lms
+                .submit_assignment(
+                    tugas_id,
+                    kelas_id,
+                    sesi_id,
+                    Some("link"),
+                    link_tugas,
+                    None,
+                    self.sandbox_upload_dir.as_deref(),
+                )
+                .await;
+        }
+
+        if !has_inline && !has_remote {
+            if let Some(portal) =
+                self.build_assignment_upload_portal_response(tugas_id, kelas_id, sesi_id)
+            {
+                return Ok(portal);
+            }
+        }
+
+        if let Some(fid) = drive_file_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let drive = self.drive.as_ref().ok_or_else(|| {
+                AppError::Validation(
+                    "Google Drive storage is not configured on this server for drive_file_id."
+                        .to_owned(),
+                )
+            })?;
+            let (resolved_name, bytes) = drive.download_file(fid, MAX_ASSIGNMENT_BYTES).await?;
+            let final_name = file_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sanitize_upload_filename)
+                .unwrap_or_else(|| sanitize_upload_filename(&resolved_name));
+            return self
+                .lms
+                .submit_assignment(
+                    tugas_id,
+                    kelas_id,
+                    sesi_id,
+                    Some("upload"),
+                    None,
+                    Some(UploadInput::Bytes {
+                        data: &bytes,
+                        name: &final_name,
+                    }),
+                    self.sandbox_upload_dir.as_deref(),
+                )
+                .await;
+        }
+
+        if let Some(url_raw) = file_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let validated = config::validate_public_https_url(url_raw)?;
+            let resp = reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| AppError::Internal(format!("HTTP client init failed: {e}")))?
+                .get(&validated)
+                .send()
+                .await
+                .map_err(|e| AppError::Http {
+                    status: 502,
+                    message: format!("Failed to download file_url: {e}"),
+                })?;
+            if !resp.status().is_success() {
+                return Err(AppError::Http {
+                    status: resp.status().as_u16(),
+                    message: format!("file_url returned HTTP {}", resp.status()),
+                });
+            }
+            let bytes = resp.bytes().await.map_err(|e| AppError::Http {
+                status: 502,
+                message: format!("Failed to read file_url body: {e}"),
+            })?;
+            if bytes.len() > MAX_ASSIGNMENT_BYTES {
+                return Err(AppError::Validation(format!(
+                    "file_url exceeds max 3 MB ({} bytes).",
+                    bytes.len()
+                )));
+            }
+            let inferred_name = url::Url::parse(&validated)
+                .ok()
+                .and_then(|u| {
+                    u.path_segments()
+                        .and_then(|mut s| s.next_back())
+                        .map(str::to_owned)
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "assignment.pdf".to_owned());
+            let final_name = file_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sanitize_upload_filename)
+                .unwrap_or_else(|| sanitize_upload_filename(&inferred_name));
+            return self
+                .lms
+                .submit_assignment(
+                    tugas_id,
+                    kelas_id,
+                    sesi_id,
+                    Some("upload"),
+                    None,
+                    Some(UploadInput::Bytes {
+                        data: &bytes,
+                        name: &final_name,
+                    }),
+                    self.sandbox_upload_dir.as_deref(),
+                )
+                .await;
+        }
+
+        let upload = self.upload_input(file_path, file_base64, file_name)?;
+        self.lms
+            .submit_assignment(
+                tugas_id,
+                kelas_id,
+                sesi_id,
+                jenis_tugas,
+                link_tugas,
+                upload,
+                self.sandbox_upload_dir.as_deref(),
+            )
+            .await
+    }
+
+    pub async fn submit_assignment_bytes(
+        &self,
+        tugas_id: i64,
+        kelas_id: i64,
+        sesi_id: i64,
+        bytes: &[u8],
+        filename: &str,
+    ) -> Result<Value> {
+        let safe_name = sanitize_upload_filename(filename);
+        self.lms
+            .submit_assignment(
+                tugas_id,
+                kelas_id,
+                sesi_id,
+                Some("upload"),
+                None,
+                Some(UploadInput::Bytes {
+                    data: bytes,
+                    name: &safe_name,
+                }),
+                self.sandbox_upload_dir.as_deref(),
+            )
+            .await
     }
 
     pub fn upload_input<'a>(

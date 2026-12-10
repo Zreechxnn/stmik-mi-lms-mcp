@@ -288,6 +288,11 @@ impl HmacTokenSigner {
             .map_err(|_| AppError::Auth("Corrupt token JSON payload.".to_owned()))
     }
 
+    pub fn derive_client_secret(&self, client_id: &str) -> Result<String> {
+        let sig = self.compute_mac(format!("oauth-client-secret:{client_id}").as_bytes())?;
+        Ok(URL_SAFE_NO_PAD.encode(sig))
+    }
+
     fn compute_mac(&self, data: &[u8]) -> Result<Vec<u8>> {
         let mut mac = <HmacSha256 as Mac>::new_from_slice(&self.key)
             .map_err(|_| AppError::Crypto("Invalid HMAC key.".to_owned()))?;

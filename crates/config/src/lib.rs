@@ -131,7 +131,8 @@ impl Settings {
 
         let mcp_public_url = env_str("MCP_PUBLIC_URL")
             .or_else(|| env_str("RENDER_EXTERNAL_URL"))
-            .or_else(|| env_str("VERCEL_PROJECT_PRODUCTION_URL").map(|h| format!("https://{h}")))
+            .or_else(|| env_str("VERCEL_PROJECT_PRODUCTION_URL").map(|h| format_https_host(&h)))
+            .or_else(|| env_str("VERCEL_URL").map(|h| format_https_host(&h)))
             .map(|u| validate_public_https_url(&u))
             .transpose()?;
 
@@ -316,6 +317,15 @@ fn default_session_path() -> PathBuf {
             .join("session.json");
     }
     PathBuf::from("session.json")
+}
+
+fn format_https_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    }
 }
 
 fn env_present(name: &str) -> bool {
