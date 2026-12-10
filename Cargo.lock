@@ -947,7 +947,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "url",
 ]
 
 [[package]]
@@ -3611,7 +3610,6 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
- "urlencoding",
 ]
 
 [[package]]

@@ -68,10 +68,7 @@ async fn main() -> Result<(), Error> {
                 .to_bytes();
             let axum_req =
                 axum::http::Request::from_parts(parts, axum::body::Body::from(req_bytes));
-            let axum_resp = router
-                .oneshot(axum_req)
-                .await
-                .map_err(|e| Error::from(e.to_string()))?;
+            let Ok(axum_resp) = router.oneshot(axum_req).await;
             let (resp_parts, body) = axum_resp.into_parts();
             let bytes = axum::body::to_bytes(body, 32 * 1024 * 1024)
                 .await
