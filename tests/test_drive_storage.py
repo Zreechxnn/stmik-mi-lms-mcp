@@ -384,6 +384,13 @@ async def test_toolkit_stdio_stays_local_and_remote_requires_drive_config(tmp_pa
     tk_remote = LmsToolkit(settings_no_drive, remote_http_mode=True)
     tk_remote.store.save(SessionData(cookies={"lms_mi_session": "s1"}, inertia_version="v1"))
     tk_remote.client.reload_session_from_store()
+    remote_lms_res = await tk_remote.download_file("/storage/local.pdf")
+    assert remote_lms_res["storage"] == "lms_url"
+    assert remote_lms_res["file_url"] == "https://lms.stmik-mi.ac.id/storage/local.pdf"
+    assert remote_lms_res["filename"] == "local.pdf"
+    assert remote_lms_res["saved_to_db"] is True
+    assert isinstance(remote_lms_res["record_id"], int)
+
     with pytest.raises(LmsValidationError, match="GoogleDrive__TokenJson"):
-        await tk_remote.download_file("/storage/local.pdf")
+        await tk_remote.siakad_download_dhs()
     await tk_remote.aclose()

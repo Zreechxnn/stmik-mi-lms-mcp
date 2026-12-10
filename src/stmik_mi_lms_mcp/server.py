@@ -403,7 +403,7 @@ async def lms_download_file(
     ] = None,
     filename: Annotated[
         str | None,
-        Field(description="Optional target filename override (saved to your Google Drive folder in HTTP mode or LMS_DOWNLOAD_DIR in stdio)."),
+        Field(description="Optional target filename override (stored with file_url in DB for LMS in HTTP mode, Google Drive for SIAKAD in HTTP mode, or LMS_DOWNLOAD_DIR in stdio)."),
     ] = None,
     source: Annotated[
         Literal["auto", "lms", "siakad"],
@@ -422,7 +422,7 @@ async def lms_download_file(
         Field(description="File category when resolving via kelas_id: 'auto', 'materi', 'rps', 'tugas', or 'pengumuman'."),
     ] = "auto",
 ) -> dict[str, Any]:
-    """Download LMS or SIAKAD materials, RPS, attachments, or documents (saved to Google Drive in HTTP mode, local disk in stdio)."""
+    """Download LMS or SIAKAD materials, RPS, attachments, or documents (stores & returns direct file_url in DB for LMS in HTTP mode, Google Drive for SIAKAD in HTTP mode, local disk in stdio)."""
     try:
         return await (await _resolve_toolkit()).download_file(
             url_or_path=url_or_path,
@@ -834,7 +834,7 @@ async def siakad_download_dhs(
     ] = None,
     filename: Annotated[
         str | None,
-        Field(description="Optional target filename override (saved to your Google Drive folder in HTTP mode or LMS_DOWNLOAD_DIR in stdio)."),
+        Field(description="Optional target filename override (stored with file_url in DB for LMS in HTTP mode, Google Drive for SIAKAD in HTTP mode, or LMS_DOWNLOAD_DIR in stdio)."),
     ] = None,
 ) -> dict[str, Any]:
     """Download student Daftar Hasil Studi (DHS) report from SIAKAD (saved to Google Drive in HTTP mode, local disk in stdio)."""

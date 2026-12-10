@@ -585,18 +585,17 @@ async def test_lms_link_form_verification_retry_and_multi_user_isolation(
             )
             dl_alice = _call_mcp_tool(client, tok_a, "lms_download_file", {"url_or_path": "/materi/10"})
             dl_alice_data = dl_alice["structuredContent"]
-            assert dl_alice_data["storage"] == "google_drive"
+            assert dl_alice_data["storage"] == "lms_url"
             assert "saved_path" not in dl_alice_data
             assert "download_url" not in dl_alice_data
-            assert dl_alice_data["drive_url"].startswith("https://drive.google.com/file/d/")
+            assert dl_alice_data["file_url"] == "https://lms.stmik-mi.ac.id/materi/10"
+            assert dl_alice_data["saved_to_db"] is True
 
             dl_bob = _call_mcp_tool(client, tok_b, "lms_download_file", {"url_or_path": "/materi/10"})
             dl_bob_data = dl_bob["structuredContent"]
-            assert dl_bob_data["storage"] == "google_drive"
-            assert dl_alice_data["drive_folder_id"] != dl_bob_data["drive_folder_id"]
-            assert dl_alice_data["drive_file_id"] != dl_bob_data["drive_file_id"]
-            assert any(name.endswith("_alice@gmail.com") for name in drive_folders)
-            assert any(name.endswith("_bob@stmik-mi.ac.id") for name in drive_folders)
+            assert dl_bob_data["storage"] == "lms_url"
+            assert dl_bob_data["file_url"] == "https://lms.stmik-mi.ac.id/materi/10"
+            assert dl_bob_data["record_id"] != dl_alice_data["record_id"]
             assert not (tmp_path / "downloads").exists()
 
             # Bob logging out with forget_credentials=True clears only Bob, leaving Alice untouched

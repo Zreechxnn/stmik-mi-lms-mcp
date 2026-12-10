@@ -53,7 +53,7 @@ flowchart LR
 - Static Bearer auth (`MCP_AUTH_TOKEN`) can run standalone or alongside OAuth 2.1 (`DualTokenVerifier`) for Antigravity, Gemini CLI, and scripts (`owner@local.mcp` in PostgreSQL when `DATABASE_URL` is configured).
 - Each authenticated OAuth user (`uid`) gets an isolated `LmsToolkit`, encrypted portal cookies (`mcp_portal_sessions` keyed by `user_id` and `origin_key`), encrypted credentials (`mcp_users`), isolated RAG rows (`mcp_rag_documents`, `mcp_rag_chunks`), scoped upload directory (`u_<sha256>`), and Google Drive subfolder (`u{user_id}_{sanitized_email}`).
 - `LmsClient` and `SiakadClient` serialize concurrent re-authentication with per-origin `asyncio.Lock` and handle Sanctum CSRF tokens, Inertia `409` asset version refreshes, `429` rate-limit retries with multipart rewind, and `204` responses.
-- In remote HTTP mode, `lms_download_file` and `siakad_download_dhs` fetch bytes in memory (no container disk writes) and upload/overwrite files into the user's subfolder under `GoogleDrive__FolderId` via `GoogleDrive__TokenJson`, returning `drive_url` and `drive_download_url` links.
+- In remote HTTP mode, `lms_download_file` for LMS documents resolves the direct `file_url`, persists it in `mcp_lms_files` per user, and returns the `file_url` directly (no Google Drive upload or disk write). `siakad_download_dhs` and SIAKAD downloads fetch bytes in memory and upload/overwrite files into the user's subfolder under `GoogleDrive__FolderId` via `GoogleDrive__TokenJson`, returning `drive_url` and `drive_download_url` links.
 - Document tools extract text from `.pdf`, `.docx`, `.pptx`, `.xlsx`/`.xlsm`, plain text, markup, and code files, with optional Vision OCR (Gemini Vision for images and scanned PDFs; OpenAI Vision for images). Chunks (`900` chars, `160` overlap) are indexed into PostgreSQL `pgvector` HNSW (`vector(768)`), Indonesian/simple `tsvector` GIN, and `pg_trgm` fused via Reciprocal Rank Fusion (`k=60`, `vector_weight=0.6`), or SQLite FTS5 locally, falling back to full-text search when no embedding API key is configured.
 
 ---
@@ -100,7 +100,7 @@ All tools are exposed with MCP `ToolAnnotations` (`read_only_hint`, `idempotent_
 
 | Tool | Mode | Description & Notes |
 | --- | --- | --- |
-| `lms_download_file` | Write | Download an LMS/SIAKAD file by `url_or_path` **or** auto-resolve by `kelas_id` (+ optional `sesi_number` `1..32`, `kind="auto" \| "materi" \| "rps" \| "tugas" \| "pengumuman"`), optional `source` (`auto`, `lms`, `siakad`) and `filename`. Saves to Google Drive in HTTP mode (max `GOOGLE_DRIVE_MAX_UPLOAD_BYTES`) or `LMS_DOWNLOAD_DIR` in `stdio`. |
+| `lms_download_file` | Write | Download an LMS/SIAKAD file by `url_or_path` **or** auto-resolve by `kelas_id` (+ optional `sesi_number` `1..32`, `kind="auto" \| "materi" \| "rps" \| "tugas" \| "pengumuman"`), optional `source` (`auto`, `lms`, `siakad`) and `filename`. In HTTP mode, LMS files save and return direct `file_url` in `mcp_lms_files` (SIAKAD files save to Google Drive); `stdio` saves to `LMS_DOWNLOAD_DIR`. |
 | `lms_submit_assignment` | Idempotent write | Submit an assignment (`tugas_id`, `kelas_id`, `sesi_id`, `jenis_tugas="upload" \| "link"`). Upload supports **`.pdf, .doc, .docx, .xls, .xlsx, .ppt, .pptx` up to 3 MB**. |
 | `lms_submit_quiz` | Idempotent write | Submit a quiz (`kuis_id`, `kelas_id`, `sesi_id`) via `submitted_link` or file upload (**max 10 MB**). |
 | `lms_post_forum` | Write | Post a reply (`comment`) to a class session forum (`forum_id`, `kelas_id`, `sesi_id`). |
@@ -257,7 +257,7 @@ Copy [`.env.example`](.env.example) to `.env`. Below is the complete list of env
 | `MCP_OAUTH_DCR_ENABLED` | `true` | Enable stateless RFC 7591 Dynamic Client Registration (`POST /register`). |
 | `MCP_OAUTH_ACCESS_TTL_SECONDS` | `3600` (`60..86400`) | Issued MCP access token lifetime in seconds. |
 | `MCP_OAUTH_REFRESH_TTL_SECONDS` | `2592000` (`300..31536000`) | Issued MCP refresh token lifetime in seconds (default 30 days, rotated on use). |
-| `GoogleDrive__TokenJson` | *(unset)* | Authorized Google Drive OAuth2 token JSON (`token`, `refresh_token`, `client_id`, `client_secret`, `token_uri`, `expiry`). Required together with `GoogleDrive__FolderId` for HTTP downloads. |
+| `GoogleDrive__TokenJson` | *(unset)* | Authorized Google Drive OAuth2 token JSON (`token`, `refresh_token`, `client_id`, `client_secret`, `token_uri`, `expiry`). Required together with `GoogleDrive__FolderId` for HTTP SIAKAD/DHS downloads. |
 | `GoogleDrive__FolderId` | *(unset)* | Target Google Drive root folder ID where per-user subfolders (`u{user_id}_{email}`) are created automatically. |
 | `GOOGLE_DRIVE_MAX_UPLOAD_BYTES` | `52428800` (50 MiB, `1 MiB..250 MiB`) | Maximum in-memory file size uploaded to Google Drive in remote HTTP mode. |
 | `LMS_DOWNLOAD_DIR` | `downloads` (`/data/downloads` in Docker, `/tmp/stmik-mi-lms/downloads` on Vercel) | Local download directory for `stdio` mode. |

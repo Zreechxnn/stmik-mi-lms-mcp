@@ -47,9 +47,12 @@ from .config import (
 from .crypto import SecretBox
 from .db import (
     AppDatabase,
+    DatabaseLmsFileStoreAdapter,
     DatabaseRagStoreAdapter,
+    LmsFileStore,
     PostgresAsyncSessionStore,
     PostgresCredentialProvider,
+    SqliteLmsFileStore,
 )
 from .doc_reader import OcrMode, extract_document_text, paginate_extracted_text
 from .drive_storage import GoogleDriveClient
@@ -107,6 +110,7 @@ class LmsToolkit:
         remote_http_mode: bool = False,
         drive_client: GoogleDriveClient | None = None,
         rag_store: RagStore | None = None,
+        file_store: LmsFileStore | None = None,
     ) -> None:
         self.settings = settings or Settings()
         self.store: Any = store or SessionStore(self.settings.session_path)
@@ -147,6 +151,9 @@ class LmsToolkit:
         )
         self.ai_client = EmbeddingAndVisionClient(self.settings)
         self.rag_store: RagStore = rag_store or SqliteRagStore(self.settings.resolved_rag_db_path)
+        self.file_store: LmsFileStore = file_store or SqliteLmsFileStore(
+            self.settings.resolved_rag_db_path, user_id=self.user_id or 0
+        )
         self.rag = RagService(self.settings, self.rag_store, self.ai_client)
 
     async def aclose(self) -> None:
@@ -692,7 +699,7 @@ class LmsToolkit:
         kind: DownloadKind = "auto",
     ) -> dict[str, Any]:
         """Download material, RPS, assignment/announcement attachment, or SIAKAD file."""
-        target_ref, resolved_source, fallback_hint, _, _ = (
+        target_ref, resolved_source, fallback_hint, resolved_kind, resolved_sesi = (
             await self._resolve_class_download_target(
                 url_or_path=url_or_path,
                 source=source,
@@ -702,7 +709,6 @@ class LmsToolkit:
             )
         )
         portal_name, portal_client = await self._resolve_portal_client(target_ref, resolved_source)
-        del portal_name
 
         if not self.remote_http_mode:
             return await portal_client.download_file(
@@ -710,6 +716,35 @@ class LmsToolkit:
                 target_filename=filename,
                 fallback_filename=fallback_hint,
             )
+
+        if portal_name == "lms" or resolved_source != "siakad":
+            file_url = portal_client._resolve_lms_url(target_ref)
+            raw_name = (
+                (filename or "").strip()
+                or (fallback_hint or "").strip()
+                or Path(urlparse(file_url).path).name
+                or "dokumen"
+            )
+            resolved_name = sanitize_upload_filename(raw_name)
+            saved = await self.file_store.save_file_url(
+                file_url=file_url,
+                filename=resolved_name,
+                kelas_id=kelas_id,
+                sesi_number=resolved_sesi,
+                source_kind=resolved_kind,
+                source_portal=portal_name,
+            )
+            return {
+                "storage": "lms_url",
+                "file_url": saved.file_url,
+                "filename": saved.filename,
+                "source": portal_name,
+                "kelas_id": saved.kelas_id,
+                "sesi_number": saved.sesi_number,
+                "source_kind": saved.source_kind,
+                "saved_to_db": True,
+                "record_id": saved.id,
+            }
 
         if self.drive_client is None:
             raise LmsValidationError(
@@ -1734,6 +1769,7 @@ class ToolkitManager:
                 remote_http_mode=remote_http_mode,
                 drive_client=self.drive_client if remote_http_mode else None,
                 rag_store=DatabaseRagStoreAdapter(self.db, user.id),
+                file_store=DatabaseLmsFileStoreAdapter(self.db, user.id),
             )
             self._user_toolkits[cache_key] = toolkit
             if len(self._user_toolkits) > _MAX_CACHED_TOOLKITS:

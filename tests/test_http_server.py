@@ -502,7 +502,7 @@ def test_http_bearer_google_drive_downloads_and_overwrite(tmp_path: Path) -> Non
             assert login_resp.status_code == 200
             assert _extract_jsonrpc_payload(login_resp.text, login_resp.headers.get("content-type", ""))["result"]["isError"] is False
 
-            # 1. First download creates user subfolder & uploads file to Google Drive (zero disk write)
+            # 1. First LMS download saves direct file_url to database (zero disk write, no Google Drive upload)
             dl1 = client.post(
                 "/mcp",
                 headers=auth_headers,
@@ -519,22 +519,22 @@ def test_http_bearer_google_drive_downloads_and_overwrite(tmp_path: Path) -> Non
             dl1_res = _extract_jsonrpc_payload(dl1.text, dl1.headers.get("content-type", ""))["result"]
             assert dl1_res["isError"] is False
             sc1 = dl1_res["structuredContent"]
-            assert sc1["storage"] == "google_drive"
+            assert sc1["storage"] == "lms_url"
             assert sc1["filename"] == "Materi Pertemuan - 7 RASM.pptx"
-            assert sc1["content_type"] == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            assert sc1["overwritten"] is False
-            assert sc1["drive_url"].startswith("https://drive.google.com/file/d/")
-            assert sc1["drive_download_url"].startswith("https://drive.google.com/uc?")
+            assert sc1["file_url"] == "https://siakadmi.stmik-mi.ac.id/download_materi/105/7"
+            assert sc1["saved_to_db"] is True
+            assert sc1["kelas_id"] == 1808
+            assert sc1["sesi_number"] == 7
+            assert sc1["source_kind"] == "materi"
             assert "saved_path" not in sc1
             assert "download_url" not in sc1
             assert "download_path" not in sc1
             assert "file_base64" not in sc1
             assert len(dl1_res["content"]) == 1
             assert not dl_dir.exists()
-            assert "u0_owner" in drive_state["folders"]
-            assert drive_state["refreshed"] == 1
+            assert drive_state["refreshed"] == 0
 
-            # 2. Second download with same filename overwrites existing Drive file
+            # 2. Second download with same URL updates existing DB record idempotently
             dl2 = client.post(
                 "/mcp",
                 headers=auth_headers,
@@ -549,10 +549,10 @@ def test_http_bearer_google_drive_downloads_and_overwrite(tmp_path: Path) -> Non
                 },
             )
             sc2 = _extract_jsonrpc_payload(dl2.text, dl2.headers.get("content-type", ""))["result"]["structuredContent"]
-            assert sc2["overwritten"] is True
-            assert sc2["drive_file_id"] == sc1["drive_file_id"]
+            assert sc2["record_id"] == sc1["record_id"]
+            assert sc2["file_url"] == sc1["file_url"]
 
-            # 3. SIAKAD DHS also uploads to Google Drive
+            # 3. SIAKAD DHS still uploads to Google Drive
             dhs_resp = client.post(
                 "/mcp",
                 headers=auth_headers,
@@ -568,7 +568,9 @@ def test_http_bearer_google_drive_downloads_and_overwrite(tmp_path: Path) -> Non
             assert dhs_sc["filename"] == "DHS.pdf"
             assert dhs_sc["drive_url"].startswith("https://drive.google.com/file/d/")
             assert not dl_dir.exists()
-            assert len(drive_state["permissions"]) == 2
+            assert "u0_owner" in drive_state["folders"]
+            assert drive_state["refreshed"] == 1
+            assert len(drive_state["permissions"]) == 1
             assert all(p["type"] == "anyone" and p["role"] == "reader" for p in drive_state["permissions"])
 
             # 4. Old /downloads/{token} proxy endpoint is no longer exposed
@@ -633,11 +635,21 @@ def test_http_bearer_remote_download_fails_clearly_when_drive_not_configured(tmp
                 headers=auth_headers,
                 json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "lms_login_credentials", "arguments": {"email": "a@stmik-mi.ac.id", "password": "pw"}}},
             )
-            dl_err = client.post(
+            dl_ok = client.post(
                 "/mcp",
                 headers=auth_headers,
                 json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "lms_download_file", "arguments": {"url_or_path": "/storage/a.pdf"}}},
             )
-            dl_res = _extract_jsonrpc_payload(dl_err.text, dl_err.headers.get("content-type", ""))["result"]
-            assert dl_res["isError"] is True
-            assert "GoogleDrive__TokenJson" in dl_res["content"][0]["text"]
+            dl_ok_res = _extract_jsonrpc_payload(dl_ok.text, dl_ok.headers.get("content-type", ""))["result"]
+            assert dl_ok_res["isError"] is False
+            assert dl_ok_res["structuredContent"]["storage"] == "lms_url"
+            assert dl_ok_res["structuredContent"]["file_url"] == "https://lms.stmik-mi.ac.id/storage/a.pdf"
+
+            dhs_err = client.post(
+                "/mcp",
+                headers=auth_headers,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "siakad_download_dhs", "arguments": {}}},
+            )
+            dhs_res = _extract_jsonrpc_payload(dhs_err.text, dhs_err.headers.get("content-type", ""))["result"]
+            assert dhs_res["isError"] is True
+            assert "GoogleDrive__TokenJson" in dhs_res["content"][0]["text"]

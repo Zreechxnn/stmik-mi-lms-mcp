@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, Sequence, runtime_checkable
@@ -168,12 +169,30 @@ VALUES
     ('rag_max_chunks_per_user', '10000', false, 'Batas maksimal potongan teks (chunk) RAG per pengguna')
 ON CONFLICT (key) DO NOTHING;
 
+CREATE TABLE IF NOT EXISTS mcp_lms_files (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES mcp_users(id) ON DELETE CASCADE,
+    kelas_id BIGINT,
+    sesi_number INT,
+    source_kind TEXT,
+    source_portal TEXT NOT NULL DEFAULT 'lms',
+    filename TEXT NOT NULL,
+    file_url TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_id, file_url)
+);
+
+CREATE INDEX IF NOT EXISTS mcp_lms_files_user_kelas_idx
+    ON mcp_lms_files (user_id, kelas_id, sesi_number);
+
 ALTER TABLE mcp_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_portal_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_oauth_jti_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_rag_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_rag_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_app_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_lms_files ENABLE ROW LEVEL SECURITY;
 
 DO $$
 BEGIN
@@ -183,7 +202,8 @@ BEGIN
         mcp_oauth_jti_events,
         mcp_rag_documents,
         mcp_rag_chunks,
-        mcp_app_settings
+        mcp_app_settings,
+        mcp_lms_files
     FROM PUBLIC;
 
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
@@ -193,7 +213,8 @@ BEGIN
             mcp_oauth_jti_events,
             mcp_rag_documents,
             mcp_rag_chunks,
-            mcp_app_settings
+            mcp_app_settings,
+            mcp_lms_files
         FROM anon;
     END IF;
 
@@ -204,7 +225,8 @@ BEGIN
             mcp_oauth_jti_events,
             mcp_rag_documents,
             mcp_rag_chunks,
-            mcp_app_settings
+            mcp_app_settings,
+            mcp_lms_files
         FROM authenticated;
     END IF;
 END
@@ -347,6 +369,47 @@ class AppDatabase(Protocol):
         is_secret: bool = False,
         description: str | None = None,
     ) -> None: ...
+
+    async def save_lms_file_url(
+        self,
+        user_id: int,
+        *,
+        file_url: str,
+        filename: str,
+        kelas_id: int | None = None,
+        sesi_number: int | None = None,
+        source_kind: str | None = None,
+        source_portal: str = "lms",
+    ) -> LmsFileRecord: ...
+
+
+class LmsFileRecord(BaseModel):
+    """Persisted LMS file URL metadata for a user."""
+
+    id: int
+    user_id: int
+    kelas_id: int | None = None
+    sesi_number: int | None = None
+    source_kind: str | None = None
+    source_portal: str = "lms"
+    filename: str
+    file_url: str
+
+
+@runtime_checkable
+class LmsFileStore(Protocol):
+    """Per-user persistence interface for LMS file URLs."""
+
+    async def save_file_url(
+        self,
+        *,
+        file_url: str,
+        filename: str,
+        kelas_id: int | None = None,
+        sesi_number: int | None = None,
+        source_kind: str | None = None,
+        source_portal: str = "lms",
+    ) -> LmsFileRecord: ...
 
 
 OWNER_OAUTH_EMAIL = "owner@local.mcp"
@@ -1269,6 +1332,44 @@ class PostgresDatabase:
                 description,
             )
 
+    async def save_lms_file_url(
+        self,
+        user_id: int,
+        *,
+        file_url: str,
+        filename: str,
+        kelas_id: int | None = None,
+        sesi_number: int | None = None,
+        source_kind: str | None = None,
+        source_portal: str = "lms",
+    ) -> LmsFileRecord:
+        pool = await self._ensure_ready()
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO mcp_lms_files (
+                    user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (user_id, file_url) DO UPDATE
+                SET kelas_id = COALESCE(EXCLUDED.kelas_id, mcp_lms_files.kelas_id),
+                    sesi_number = COALESCE(EXCLUDED.sesi_number, mcp_lms_files.sesi_number),
+                    source_kind = COALESCE(EXCLUDED.source_kind, mcp_lms_files.source_kind),
+                    source_portal = EXCLUDED.source_portal,
+                    filename = EXCLUDED.filename,
+                    updated_at = now()
+                RETURNING id, user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+                """,
+                user_id,
+                kelas_id,
+                sesi_number,
+                source_kind,
+                source_portal,
+                filename,
+                file_url,
+            )
+        return LmsFileRecord(**dict(row))
+
 
 class InMemoryDatabase:
     """In-memory AppDatabase implementation with real SecretBox encryption for unit tests."""
@@ -1284,6 +1385,8 @@ class InMemoryDatabase:
         self._rag_docs: dict[int, dict[str, Any]] = {}
         self._rag_chunks: dict[int, list[dict[str, Any]]] = {}
         self._app_settings: dict[str, tuple[str | None, str | None, bool]] = {}
+        self._next_lms_file_id = 1
+        self._lms_files: dict[tuple[int, str], LmsFileRecord] = {}
 
     async def ensure_schema(self) -> None:
         return None
@@ -1795,6 +1898,46 @@ class InMemoryDatabase:
             else:
                 self._app_settings[clean_key] = (clean_val, None, is_secret)
 
+    async def save_lms_file_url(
+        self,
+        user_id: int,
+        *,
+        file_url: str,
+        filename: str,
+        kelas_id: int | None = None,
+        sesi_number: int | None = None,
+        source_kind: str | None = None,
+        source_portal: str = "lms",
+    ) -> LmsFileRecord:
+        async with self._lock:
+            key = (user_id, file_url)
+            existing = self._lms_files.get(key)
+            if existing is not None:
+                updated = existing.model_copy(
+                    update={
+                        "kelas_id": kelas_id if kelas_id is not None else existing.kelas_id,
+                        "sesi_number": sesi_number if sesi_number is not None else existing.sesi_number,
+                        "source_kind": source_kind if source_kind is not None else existing.source_kind,
+                        "source_portal": source_portal,
+                        "filename": filename,
+                    }
+                )
+                self._lms_files[key] = updated
+                return updated
+            record = LmsFileRecord(
+                id=self._next_lms_file_id,
+                user_id=user_id,
+                kelas_id=kelas_id,
+                sesi_number=sesi_number,
+                source_kind=source_kind,
+                source_portal=source_portal,
+                filename=filename,
+                file_url=file_url,
+            )
+            self._next_lms_file_id += 1
+            self._lms_files[key] = record
+            return record
+
 
 class PostgresAsyncSessionStore(AsyncSessionStore):
     """Per-user AsyncSessionStore backed by AppDatabase."""
@@ -1932,4 +2075,134 @@ class DatabaseRagStoreAdapter:
             document_id=document_id,
             kelas_id=kelas_id,
             clear_all=clear_all,
+        )
+
+
+class DatabaseLmsFileStoreAdapter:
+    """Per-user LmsFileStore backed by PostgreSQL or InMemoryDatabase."""
+
+    def __init__(self, db: AppDatabase, user_id: int) -> None:
+        self._db = db
+        self._user_id = user_id
+
+    async def save_file_url(
+        self,
+        *,
+        file_url: str,
+        filename: str,
+        kelas_id: int | None = None,
+        sesi_number: int | None = None,
+        source_kind: str | None = None,
+        source_portal: str = "lms",
+    ) -> LmsFileRecord:
+        return await self._db.save_lms_file_url(
+            self._user_id,
+            file_url=file_url,
+            filename=filename,
+            kelas_id=kelas_id,
+            sesi_number=sesi_number,
+            source_kind=source_kind,
+            source_portal=source_portal,
+        )
+
+
+class SqliteLmsFileStore:
+    """Local SQLite fallback for mcp_lms_files when DATABASE_URL is not configured."""
+
+    def __init__(self, db_path: Path, *, user_id: int = 0) -> None:
+        self._db_path = db_path
+        self._user_id = user_id
+        self._initialized = False
+
+    def _connect(self) -> sqlite3.Connection:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self._db_path)
+        conn.row_factory = sqlite3.Row
+        if not self._initialized:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS mcp_lms_files (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    kelas_id INTEGER,
+                    sesi_number INTEGER,
+                    source_kind TEXT,
+                    source_portal TEXT NOT NULL DEFAULT 'lms',
+                    filename TEXT NOT NULL,
+                    file_url TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE (user_id, file_url)
+                )
+                """
+            )
+            conn.commit()
+            self._initialized = True
+        return conn
+
+    def _save_sync(
+        self,
+        *,
+        file_url: str,
+        filename: str,
+        kelas_id: int | None,
+        sesi_number: int | None,
+        source_kind: str | None,
+        source_portal: str,
+    ) -> LmsFileRecord:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO mcp_lms_files (
+                    user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (user_id, file_url) DO UPDATE
+                SET kelas_id = COALESCE(excluded.kelas_id, mcp_lms_files.kelas_id),
+                    sesi_number = COALESCE(excluded.sesi_number, mcp_lms_files.sesi_number),
+                    source_kind = COALESCE(excluded.source_kind, mcp_lms_files.source_kind),
+                    source_portal = excluded.source_portal,
+                    filename = excluded.filename,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    self._user_id,
+                    kelas_id,
+                    sesi_number,
+                    source_kind,
+                    source_portal,
+                    filename,
+                    file_url,
+                ),
+            )
+            conn.commit()
+            row = conn.execute(
+                """
+                SELECT id, user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+                FROM mcp_lms_files
+                WHERE user_id = ? AND file_url = ?
+                """,
+                (self._user_id, file_url),
+            ).fetchone()
+        assert row is not None
+        return LmsFileRecord(**dict(row))
+
+    async def save_file_url(
+        self,
+        *,
+        file_url: str,
+        filename: str,
+        kelas_id: int | None = None,
+        sesi_number: int | None = None,
+        source_kind: str | None = None,
+        source_portal: str = "lms",
+    ) -> LmsFileRecord:
+        return await asyncio.to_thread(
+            self._save_sync,
+            file_url=file_url,
+            filename=filename,
+            kelas_id=kelas_id,
+            sesi_number=sesi_number,
+            source_kind=source_kind,
+            source_portal=source_portal,
         )
