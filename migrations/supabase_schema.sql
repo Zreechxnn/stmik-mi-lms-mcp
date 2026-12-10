@@ -141,13 +141,32 @@ VALUES
     ('rag_max_chunks_per_user', '10000', false, 'Batas maksimal potongan teks (chunk) RAG per pengguna')
 ON CONFLICT (key) DO NOTHING;
 
--- 7. Supabase PostgREST Row-Level Security Hardening
+-- 7. Per-User LMS File URLs (direct URL storage without Google Drive)
+CREATE TABLE IF NOT EXISTS mcp_lms_files (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES mcp_users(id) ON DELETE CASCADE,
+    kelas_id BIGINT,
+    sesi_number INT,
+    source_kind TEXT,
+    source_portal TEXT NOT NULL DEFAULT 'lms',
+    filename TEXT NOT NULL,
+    file_url TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (user_id, file_url)
+);
+
+CREATE INDEX IF NOT EXISTS mcp_lms_files_user_kelas_idx
+    ON mcp_lms_files (user_id, kelas_id, sesi_number);
+
+-- 8. Supabase PostgREST Row-Level Security Hardening
 ALTER TABLE mcp_users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_portal_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_oauth_jti_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_rag_documents ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_rag_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE mcp_app_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE mcp_lms_files ENABLE ROW LEVEL SECURITY;
 
 DO $$
 BEGIN
@@ -157,7 +176,8 @@ BEGIN
         mcp_oauth_jti_events,
         mcp_rag_documents,
         mcp_rag_chunks,
-        mcp_app_settings
+        mcp_app_settings,
+        mcp_lms_files
     FROM PUBLIC;
 
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
@@ -167,7 +187,8 @@ BEGIN
             mcp_oauth_jti_events,
             mcp_rag_documents,
             mcp_rag_chunks,
-            mcp_app_settings
+            mcp_app_settings,
+            mcp_lms_files
         FROM anon;
     END IF;
 
@@ -178,7 +199,8 @@ BEGIN
             mcp_oauth_jti_events,
             mcp_rag_documents,
             mcp_rag_chunks,
-            mcp_app_settings
+            mcp_app_settings,
+            mcp_lms_files
         FROM authenticated;
     END IF;
 END

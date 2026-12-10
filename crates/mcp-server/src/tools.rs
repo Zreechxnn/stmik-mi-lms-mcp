@@ -777,27 +777,17 @@ impl StmikMcpServer {
         Parameters(args): Parameters<DownloadFileArgs>,
     ) -> Result<CallToolResult, McpError> {
         let tk = self.toolkit().await?;
-        let url = args
-            .url_or_path
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| McpError::invalid_params("url_or_path is required.", None))?;
-        let max_bytes = tk.settings.google_drive_max_upload_bytes;
-        let use_siakad = args.source.as_deref() == Some("siakad");
-        let (bytes, fname, mime) = if use_siakad {
-            tk.siakad
-                .inner()
-                .fetch_download_bytes(url, max_bytes, args.filename.as_deref())
-                .await
-                .map_err(map_app_err)?
-        } else {
-            tk.lms
-                .inner()
-                .fetch_download_bytes(url, max_bytes, args.filename.as_deref())
-                .await
-                .map_err(map_app_err)?
-        };
-        ok_json(tk.deliver_download(&bytes, &fname, &mime).await)
+        ok_json(
+            tk.download_file(
+                args.url_or_path.as_deref(),
+                args.filename.as_deref(),
+                args.source.as_deref().unwrap_or("auto"),
+                args.kelas_id,
+                args.sesi_number,
+                args.kind.as_deref().unwrap_or("auto"),
+            )
+            .await,
+        )
     }
 
     #[tool(

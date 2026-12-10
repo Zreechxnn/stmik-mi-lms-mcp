@@ -2,8 +2,8 @@ use config::{Settings, TransportMode, extract_hostname, sanitize_upload_filename
 use crypto::SecretBox;
 use domain::{
     AppError, BrowserSsoLauncher, CloudStorageProvider, CredentialProvider, EmbeddingProvider,
-    NewRagChunk, NewRagDocument, OcrMode, OcrProvider, PortalSessionStore, RagRepository, Result,
-    RuntimeSettings, SearchMode, SettingsRepository, UserRepository,
+    LmsFileRepository, NewRagChunk, NewRagDocument, OcrMode, OcrProvider, PortalSessionStore,
+    RagRepository, Result, RuntimeSettings, SearchMode, SettingsRepository, UserRepository,
 };
 use portal_client::{
     FantocciniFirefoxLauncher, InertiaClient, LmsClient, SiakadClient, UploadInput,
@@ -30,6 +30,13 @@ pub type RagProviders = (
     Option<Arc<dyn OcrProvider>>,
 );
 
+pub type UserRepos = (
+    Arc<dyn PortalSessionStore>,
+    Arc<dyn CredentialProvider>,
+    Arc<dyn RagRepository>,
+    Arc<dyn LmsFileRepository>,
+);
+
 pub struct LmsToolkit {
     pub user_id: i64,
     pub user_email: String,
@@ -40,6 +47,7 @@ pub struct LmsToolkit {
     pub lms: LmsClient,
     pub siakad: SiakadClient,
     pub rag_repo: Arc<dyn RagRepository>,
+    pub file_repo: Arc<dyn LmsFileRepository>,
     pub drive: Option<Arc<dyn CloudStorageProvider>>,
     pub browser_sso: Option<Arc<dyn BrowserSsoLauncher>>,
     pub sandbox_upload_dir: Option<PathBuf>,
@@ -246,6 +254,13 @@ impl LmsToolkit {
             }));
         }
 
+        if self.settings.mcp_transport != TransportMode::Stdio {
+            return Err(AppError::Validation(
+                "Penyimpanan Google Drive belum dikonfigurasi pada server HTTP ini (atur GoogleDrive__TokenJson dan GoogleDrive__FolderId di environment)."
+                    .to_owned(),
+            ));
+        }
+
         std::fs::create_dir_all(&self.settings.lms_download_dir)
             .map_err(|e| AppError::Storage(format!("Failed to create download dir: {e}")))?;
         let dest = self.settings.lms_download_dir.join(&safe_name);
@@ -259,6 +274,343 @@ impl LmsToolkit {
             "size_bytes": bytes.len(),
             "mime_type": mime_type,
         }))
+    }
+
+    pub async fn resolve_portal_is_siakad(&self, target_ref: &str, source: &str) -> bool {
+        match source.trim().to_lowercase().as_str() {
+            "siakad" => true,
+            "lms" => false,
+            _ => {
+                let rt = self.runtime.read().await;
+                let siakad_host = extract_hostname(&rt.siakad_base_url);
+                let target_host = extract_hostname(target_ref);
+                !target_host.is_empty()
+                    && target_host == siakad_host
+                    && self.siakad.inner().has_session_or_credentials().await
+            }
+        }
+    }
+
+    pub fn extract_class_file_candidates(
+        detail: &Value,
+        sesi_number: Option<i32>,
+        include_announcements: bool,
+    ) -> Vec<Value> {
+        fn collect_refs(
+            val: &Value,
+            source_kind: &str,
+            sesi_num: Option<i64>,
+            out: &mut Vec<Value>,
+        ) {
+            match val {
+                Value::Object(map) => {
+                    let title = map
+                        .get("judul")
+                        .or_else(|| map.get("nama"))
+                        .or_else(|| map.get("title"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    for key in [
+                        "file",
+                        "file_url",
+                        "url",
+                        "lampiran",
+                        "file_materi",
+                        "file_tugas",
+                        "file_rps",
+                        "link",
+                    ] {
+                        if let Some(s) = map.get(key).and_then(Value::as_str) {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty()
+                                && (trimmed.starts_with("https://") || trimmed.starts_with('/'))
+                            {
+                                let hint = url::Url::parse(trimmed)
+                                    .ok()
+                                    .and_then(|u| {
+                                        u.path_segments()
+                                            .and_then(|mut seg| seg.next_back())
+                                            .map(str::to_owned)
+                                    })
+                                    .unwrap_or_else(|| {
+                                        trimmed.rsplit('/').next().unwrap_or("").to_owned()
+                                    });
+                                out.push(serde_json::json!({
+                                    "source_kind": source_kind,
+                                    "sesi_number": sesi_num,
+                                    "title": title,
+                                    "url_or_path": trimmed,
+                                    "filename_hint": hint,
+                                }));
+                            }
+                        }
+                    }
+                    for v in map.values() {
+                        if v.is_array() || v.is_object() {
+                            collect_refs(v, source_kind, sesi_num, out);
+                        }
+                    }
+                }
+                Value::Array(arr) => {
+                    for item in arr {
+                        collect_refs(item, source_kind, sesi_num, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut out = Vec::new();
+        if let Some(rps) = detail.pointer("/props/rps") {
+            collect_refs(rps, "rps", None, &mut out);
+        }
+        if let Some(kelas_rps) = detail.pointer("/props/kelas/rps") {
+            collect_refs(kelas_rps, "rps", None, &mut out);
+        }
+        if let Some(sesi_arr) = detail.pointer("/props/sesi").and_then(Value::as_array) {
+            for s in sesi_arr {
+                let s_num = s
+                    .get("sesi")
+                    .or_else(|| s.get("pertemuan"))
+                    .and_then(Value::as_i64);
+                if let Some(wanted) = sesi_number {
+                    if s_num != Some(i64::from(wanted)) {
+                        continue;
+                    }
+                }
+                if let Some(m) = s.get("materi") {
+                    collect_refs(m, "materi", s_num, &mut out);
+                }
+                if let Some(t) = s.get("tugas") {
+                    collect_refs(t, "tugas", s_num, &mut out);
+                }
+                if include_announcements {
+                    if let Some(p) = s.get("pengumuman") {
+                        collect_refs(p, "pengumuman", s_num, &mut out);
+                    }
+                }
+            }
+        }
+        if include_announcements {
+            if let Some(p) = detail.pointer("/props/pengumuman") {
+                collect_refs(p, "pengumuman", None, &mut out);
+            }
+        }
+        out
+    }
+
+    pub async fn resolve_class_download_target(
+        &self,
+        url_or_path: Option<&str>,
+        source: &str,
+        kelas_id: Option<i64>,
+        sesi_number: Option<i32>,
+        kind: &str,
+    ) -> Result<(String, String, Option<String>, Option<String>, Option<i32>)> {
+        if let Some(u) = url_or_path.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok((u.to_owned(), source.to_owned(), None, None, sesi_number));
+        }
+        let resolved_kelas_id = kelas_id.ok_or_else(|| {
+            AppError::Validation(
+                "Berikan url_or_path atau kelas_id (opsional dengan sesi_number dan kind) untuk mengunduh file."
+                    .to_owned(),
+            )
+        })?;
+
+        let kind_norm = kind.trim().to_lowercase();
+        let effective_sesi = if kind_norm == "rps" || kind_norm == "pengumuman" {
+            None
+        } else {
+            sesi_number
+        };
+        let detail = self.lms.get_class_detail(resolved_kelas_id).await?;
+        let files = Self::extract_class_file_candidates(
+            &detail,
+            effective_sesi,
+            kind_norm == "auto" || kind_norm == "pengumuman",
+        );
+
+        let candidates: Vec<Value> = if kind_norm != "auto" && !kind_norm.is_empty() {
+            files
+                .into_iter()
+                .filter(|f| {
+                    f.get("source_kind").and_then(Value::as_str) == Some(kind_norm.as_str())
+                })
+                .collect()
+        } else if let Some(s_num) = sesi_number {
+            let materi_hits: Vec<Value> = files
+                .iter()
+                .filter(|f| {
+                    f.get("source_kind").and_then(Value::as_str) == Some("materi")
+                        && f.get("sesi_number").and_then(Value::as_i64) == Some(i64::from(s_num))
+                })
+                .cloned()
+                .collect();
+            if materi_hits.is_empty() {
+                files
+                    .into_iter()
+                    .filter(|f| {
+                        f.get("sesi_number").and_then(Value::as_i64) == Some(i64::from(s_num))
+                    })
+                    .collect()
+            } else {
+                materi_hits
+            }
+        } else {
+            files
+        };
+
+        if candidates.is_empty() {
+            return Err(AppError::Validation(format!(
+                "Tidak ditemukan file untuk kelas_id={resolved_kelas_id}, sesi_number={sesi_number:?}, kind={kind_norm:?}."
+            )));
+        }
+        if candidates.len() > 1 && kind_norm != "rps" {
+            let preview: Vec<String> = candidates
+                .iter()
+                .take(6)
+                .map(|c| {
+                    format!(
+                        "sesi={:?} kind={:?} url={}",
+                        c.get("sesi_number").and_then(Value::as_i64),
+                        c.get("source_kind").and_then(Value::as_str),
+                        c.get("url_or_path").and_then(Value::as_str).unwrap_or("")
+                    )
+                })
+                .collect();
+            return Err(AppError::Validation(format!(
+                "Ditemukan {} file yang cocok untuk kelas_id={resolved_kelas_id}. Tentukan sesi_number, kind, atau url_or_path spesifik: {}",
+                candidates.len(),
+                preview.join("; ")
+            )));
+        }
+
+        let chosen = &candidates[0];
+        let target_url = chosen
+            .get("url_or_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let hint = chosen
+            .get("filename_hint")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let resolved_kind = chosen
+            .get("source_kind")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let resolved_sesi = chosen
+            .get("sesi_number")
+            .and_then(Value::as_i64)
+            .map(|n| n as i32)
+            .or(sesi_number);
+        Ok((
+            target_url,
+            source.to_owned(),
+            hint,
+            resolved_kind,
+            resolved_sesi,
+        ))
+    }
+
+    pub async fn download_file(
+        &self,
+        url_or_path: Option<&str>,
+        filename: Option<&str>,
+        source: &str,
+        kelas_id: Option<i64>,
+        sesi_number: Option<i32>,
+        kind: &str,
+    ) -> Result<Value> {
+        let (target_ref, resolved_source, fallback_hint, resolved_kind, resolved_sesi) = self
+            .resolve_class_download_target(url_or_path, source, kelas_id, sesi_number, kind)
+            .await?;
+        let use_siakad = self
+            .resolve_portal_is_siakad(&target_ref, &resolved_source)
+            .await;
+
+        if self.settings.mcp_transport == TransportMode::Stdio {
+            let max_bytes = self.settings.google_drive_max_upload_bytes;
+            let name_override = filename.or(fallback_hint.as_deref());
+            let (bytes, fname, mime) = if use_siakad {
+                self.siakad
+                    .inner()
+                    .fetch_download_bytes(&target_ref, max_bytes, name_override)
+                    .await?
+            } else {
+                self.lms
+                    .inner()
+                    .fetch_download_bytes(&target_ref, max_bytes, name_override)
+                    .await?
+            };
+            return self.deliver_download(&bytes, &fname, &mime).await;
+        }
+
+        if !use_siakad {
+            let rt = self.runtime.read().await;
+            let full_url =
+                if target_ref.starts_with("https://") || target_ref.starts_with("http://") {
+                    target_ref.clone()
+                } else {
+                    let base = rt.lms_base_url.trim_end_matches('/');
+                    let rel = target_ref.trim_start_matches('/');
+                    format!("{base}/{rel}")
+                };
+            drop(rt);
+
+            let raw_name = filename
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| fallback_hint.clone())
+                .or_else(|| {
+                    url::Url::parse(&full_url)
+                        .ok()
+                        .and_then(|u| {
+                            u.path_segments()
+                                .and_then(|mut seg| seg.next_back())
+                                .map(str::to_owned)
+                        })
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "dokumen".to_owned());
+            let resolved_name = sanitize_upload_filename(&raw_name);
+            let saved = self
+                .file_repo
+                .save_file_url(
+                    self.user_id,
+                    &full_url,
+                    &resolved_name,
+                    kelas_id,
+                    resolved_sesi,
+                    resolved_kind.as_deref(),
+                    "lms",
+                )
+                .await?;
+            return Ok(serde_json::json!({
+                "storage": "lms_url",
+                "file_url": saved.file_url,
+                "filename": saved.filename,
+                "source": "lms",
+                "kelas_id": saved.kelas_id,
+                "sesi_number": saved.sesi_number,
+                "source_kind": saved.source_kind,
+                "saved_to_db": true,
+                "record_id": saved.id,
+            }));
+        }
+
+        let max_bytes = self.settings.google_drive_max_upload_bytes;
+        let name_override = filename.or(fallback_hint.as_deref());
+        let (bytes, fname, mime) = self
+            .siakad
+            .inner()
+            .fetch_download_bytes(&target_ref, max_bytes, name_override)
+            .await?;
+        self.deliver_download(&bytes, &fname, &mime).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -744,29 +1096,27 @@ impl ToolkitManager {
         }
 
         let rt = self.runtime.read().await.clone();
-        let (session_store, credentials, rag_repo): (
-            Arc<dyn PortalSessionStore>,
-            Arc<dyn CredentialProvider>,
-            Arc<dyn RagRepository>,
-        ) = if let Some(db) = &self.pg_db {
-            (
-                Arc::new(PostgresSessionStore::new(db.clone(), user_id)),
-                Arc::new(PostgresCredentialProvider::new(db.clone(), user_id)),
-                Arc::new(db.clone()),
-            )
-        } else {
-            let rag = self
-                .local_rag
-                .as_ref()
-                .ok_or_else(|| AppError::Internal("Local SQLite RAG store missing.".to_owned()))?;
-            (
-                Arc::new(FileSessionStore::new(
-                    self.settings.lms_session_path.clone(),
-                )),
-                Arc::new(InMemoryCredentialProvider::default()),
-                Arc::clone(rag) as Arc<dyn RagRepository>,
-            )
-        };
+        let (session_store, credentials, rag_repo, file_repo): UserRepos =
+            if let Some(db) = &self.pg_db {
+                (
+                    Arc::new(PostgresSessionStore::new(db.clone(), user_id)),
+                    Arc::new(PostgresCredentialProvider::new(db.clone(), user_id)),
+                    Arc::new(db.clone()),
+                    Arc::new(db.clone()),
+                )
+            } else {
+                let rag = self.local_rag.as_ref().ok_or_else(|| {
+                    AppError::Internal("Local SQLite RAG store missing.".to_owned())
+                })?;
+                (
+                    Arc::new(FileSessionStore::new(
+                        self.settings.lms_session_path.clone(),
+                    )),
+                    Arc::new(InMemoryCredentialProvider::default()),
+                    Arc::clone(rag) as Arc<dyn RagRepository>,
+                    Arc::clone(rag) as Arc<dyn LmsFileRepository>,
+                )
+            };
 
         let siakad_host = extract_hostname(&rt.siakad_base_url);
         let lms_inertia = Arc::new(InertiaClient::new(
@@ -811,6 +1161,7 @@ impl ToolkitManager {
             lms: LmsClient::new(lms_inertia),
             siakad: SiakadClient::new(siakad_inertia),
             rag_repo,
+            file_repo,
             drive: self.drive.clone(),
             browser_sso: Some(Arc::new(FantocciniFirefoxLauncher)),
             sandbox_upload_dir,

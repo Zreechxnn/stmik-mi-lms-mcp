@@ -1,7 +1,7 @@
 use crate::error::Result;
 use crate::models::{
-    DriveUploadResult, NewRagChunk, NewRagDocument, RagDocument, RuntimeSettings, SearchHit,
-    SearchMode, SessionData, UserRecord,
+    DriveUploadResult, LmsFileRecord, NewRagChunk, NewRagDocument, RagDocument, RuntimeSettings,
+    SearchHit, SearchMode, SessionData, UserRecord,
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -92,6 +92,27 @@ pub trait RagRepository: Send + Sync {
     async fn delete_document(&self, user_id: i64, document_id: i64) -> Result<u64>;
     async fn delete_by_kelas(&self, user_id: i64, kelas_id: i64) -> Result<u64>;
     async fn clear_all(&self, user_id: i64) -> Result<u64>;
+}
+
+#[async_trait]
+pub trait LmsFileRepository: Send + Sync {
+    async fn save_file_url(
+        &self,
+        user_id: i64,
+        file_url: &str,
+        filename: &str,
+        kelas_id: Option<i64>,
+        sesi_number: Option<i32>,
+        source_kind: Option<&str>,
+        source_portal: &str,
+    ) -> Result<LmsFileRecord>;
+
+    async fn list_file_urls(
+        &self,
+        user_id: i64,
+        kelas_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<LmsFileRecord>>;
 }
 
 #[async_trait]

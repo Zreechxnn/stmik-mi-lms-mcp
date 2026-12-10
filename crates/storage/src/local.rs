@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use domain::{
-    AppError, CredentialProvider, NewRagChunk, NewRagDocument, PortalSessionStore, RagDocument,
-    RagRepository, Result, SearchHit, SearchMode, SessionData,
+    AppError, CredentialProvider, LmsFileRecord, LmsFileRepository, NewRagChunk, NewRagDocument,
+    PortalSessionStore, RagDocument, RagRepository, Result, SearchHit, SearchMode, SessionData,
 };
 use serde_json::Value;
 use sqlx::{
@@ -197,6 +197,19 @@ impl SqliteRagStore {
             CREATE TRIGGER IF NOT EXISTS rag_chunks_ad AFTER DELETE ON rag_chunks BEGIN
                 INSERT INTO rag_chunks_fts(rag_chunks_fts, rowid, content) VALUES ('delete', old.id, old.content);
             END;
+            CREATE TABLE IF NOT EXISTS mcp_lms_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                kelas_id INTEGER,
+                sesi_number INTEGER,
+                source_kind TEXT,
+                source_portal TEXT NOT NULL DEFAULT 'lms',
+                filename TEXT NOT NULL,
+                file_url TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE (user_id, file_url)
+            );
             "#,
         )
         .execute(&pool)
@@ -447,6 +460,111 @@ impl RagRepository for SqliteRagStore {
             .await
             .map_err(|e| AppError::Storage(format!("SQLite clear_all failed: {e}")))?;
         Ok(res.rows_affected())
+    }
+}
+
+#[async_trait]
+impl LmsFileRepository for SqliteRagStore {
+    async fn save_file_url(
+        &self,
+        user_id: i64,
+        file_url: &str,
+        filename: &str,
+        kelas_id: Option<i64>,
+        sesi_number: Option<i32>,
+        source_kind: Option<&str>,
+        source_portal: &str,
+    ) -> Result<LmsFileRecord> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO mcp_lms_files (
+                user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT (user_id, file_url) DO UPDATE
+            SET kelas_id = COALESCE(excluded.kelas_id, mcp_lms_files.kelas_id),
+                sesi_number = COALESCE(excluded.sesi_number, mcp_lms_files.sesi_number),
+                source_kind = COALESCE(excluded.source_kind, mcp_lms_files.source_kind),
+                source_portal = excluded.source_portal,
+                filename = excluded.filename,
+                updated_at = datetime('now')
+            RETURNING id, user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+            "#,
+        )
+        .bind(user_id)
+        .bind(kelas_id)
+        .bind(sesi_number)
+        .bind(source_kind)
+        .bind(source_portal)
+        .bind(filename)
+        .bind(file_url)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Storage(format!("SQLite save_file_url failed: {e}")))?;
+
+        Ok(LmsFileRecord {
+            id: row.get("id"),
+            user_id: row.get("user_id"),
+            kelas_id: row.get("kelas_id"),
+            sesi_number: row.get("sesi_number"),
+            source_kind: row.get("source_kind"),
+            source_portal: row.get("source_portal"),
+            filename: row.get("filename"),
+            file_url: row.get("file_url"),
+        })
+    }
+
+    async fn list_file_urls(
+        &self,
+        user_id: i64,
+        kelas_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<LmsFileRecord>> {
+        let rows = if let Some(kid) = kelas_id {
+            sqlx::query(
+                r#"
+                SELECT id, user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+                FROM mcp_lms_files
+                WHERE user_id = ?1 AND kelas_id = ?2
+                ORDER BY updated_at DESC
+                LIMIT ?3
+                "#,
+            )
+            .bind(user_id)
+            .bind(kid)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+                FROM mcp_lms_files
+                WHERE user_id = ?1
+                ORDER BY updated_at DESC
+                LIMIT ?2
+                "#,
+            )
+            .bind(user_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+        }
+        .map_err(|e| AppError::Storage(format!("SQLite list_file_urls failed: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| LmsFileRecord {
+                id: r.get("id"),
+                user_id: r.get("user_id"),
+                kelas_id: r.get("kelas_id"),
+                sesi_number: r.get("sesi_number"),
+                source_kind: r.get("source_kind"),
+                source_portal: r.get("source_portal"),
+                filename: r.get("filename"),
+                file_url: r.get("file_url"),
+            })
+            .collect())
     }
 }
 

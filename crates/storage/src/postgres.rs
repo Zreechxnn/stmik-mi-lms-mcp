@@ -2,9 +2,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use crypto::SecretBox;
 use domain::{
-    AppError, CredentialProvider, JtiReplayStore, NewRagChunk, NewRagDocument, OriginSession,
-    PortalSessionStore, RagDocument, RagRepository, Result, RuntimeSettings, SearchHit, SearchMode,
-    SessionData, SettingsRepository, UserRecord, UserRepository,
+    AppError, CredentialProvider, JtiReplayStore, LmsFileRecord, LmsFileRepository, NewRagChunk,
+    NewRagDocument, OriginSession, PortalSessionStore, RagDocument, RagRepository, Result,
+    RuntimeSettings, SearchHit, SearchMode, SessionData, SettingsRepository, UserRecord,
+    UserRepository,
 };
 use serde_json::Value;
 use sqlx::{
@@ -18,6 +19,7 @@ use std::sync::Arc;
 const MIGRATION_001: &str = include_str!("../../../migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("../../../migrations/002_rag.sql");
 const MIGRATION_003: &str = include_str!("../../../migrations/003_app_settings_and_rls.sql");
+const MIGRATION_004: &str = include_str!("../../../migrations/004_lms_files.sql");
 const SCHEMA_ADVISORY_LOCK_ID: i64 = 7_482_910_341;
 
 #[derive(Clone)]
@@ -72,7 +74,7 @@ impl PostgresDatabase {
             .await
             .map_err(|e| AppError::Storage(format!("Failed to acquire migration lock: {e}")))?;
 
-        for sql in [MIGRATION_001, MIGRATION_002, MIGRATION_003] {
+        for sql in [MIGRATION_001, MIGRATION_002, MIGRATION_003, MIGRATION_004] {
             sqlx::raw_sql(sql)
                 .execute(&mut *tx)
                 .await
@@ -902,5 +904,110 @@ fn map_search_hit(row: &sqlx::postgres::PgRow) -> SearchHit {
         content: row.get("content"),
         score: 0.0,
         neighbors: Vec::new(),
+    }
+}
+
+#[async_trait]
+impl LmsFileRepository for PostgresDatabase {
+    async fn save_file_url(
+        &self,
+        user_id: i64,
+        file_url: &str,
+        filename: &str,
+        kelas_id: Option<i64>,
+        sesi_number: Option<i32>,
+        source_kind: Option<&str>,
+        source_portal: &str,
+    ) -> Result<LmsFileRecord> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO mcp_lms_files (
+                user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            ON CONFLICT (user_id, file_url) DO UPDATE
+            SET kelas_id = COALESCE(EXCLUDED.kelas_id, mcp_lms_files.kelas_id),
+                sesi_number = COALESCE(EXCLUDED.sesi_number, mcp_lms_files.sesi_number),
+                source_kind = COALESCE(EXCLUDED.source_kind, mcp_lms_files.source_kind),
+                source_portal = EXCLUDED.source_portal,
+                filename = EXCLUDED.filename,
+                updated_at = now()
+            RETURNING id, user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+            "#,
+        )
+        .bind(user_id)
+        .bind(kelas_id)
+        .bind(sesi_number)
+        .bind(source_kind)
+        .bind(source_portal)
+        .bind(filename)
+        .bind(file_url)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::Storage(format!("Failed to save LMS file URL: {e}")))?;
+
+        Ok(LmsFileRecord {
+            id: row.get("id"),
+            user_id: row.get("user_id"),
+            kelas_id: row.get("kelas_id"),
+            sesi_number: row.get("sesi_number"),
+            source_kind: row.get("source_kind"),
+            source_portal: row.get("source_portal"),
+            filename: row.get("filename"),
+            file_url: row.get("file_url"),
+        })
+    }
+
+    async fn list_file_urls(
+        &self,
+        user_id: i64,
+        kelas_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<LmsFileRecord>> {
+        let rows = if let Some(kid) = kelas_id {
+            sqlx::query(
+                r#"
+                SELECT id, user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+                FROM mcp_lms_files
+                WHERE user_id = $1 AND kelas_id = $2
+                ORDER BY updated_at DESC
+                LIMIT $3
+                "#,
+            )
+            .bind(user_id)
+            .bind(kid)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                r#"
+                SELECT id, user_id, kelas_id, sesi_number, source_kind, source_portal, filename, file_url
+                FROM mcp_lms_files
+                WHERE user_id = $1
+                ORDER BY updated_at DESC
+                LIMIT $2
+                "#,
+            )
+            .bind(user_id)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+        }
+        .map_err(|e| AppError::Storage(format!("Failed to list LMS file URLs: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| LmsFileRecord {
+                id: r.get("id"),
+                user_id: r.get("user_id"),
+                kelas_id: r.get("kelas_id"),
+                sesi_number: r.get("sesi_number"),
+                source_kind: r.get("source_kind"),
+                source_portal: r.get("source_portal"),
+                filename: r.get("filename"),
+                file_url: r.get("file_url"),
+            })
+            .collect())
     }
 }

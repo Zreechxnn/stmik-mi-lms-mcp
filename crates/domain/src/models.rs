@@ -273,3 +273,15 @@ pub struct DriveUploadResult {
     pub drive_download_url: String,
     pub size_bytes: usize,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LmsFileRecord {
+    pub id: i64,
+    pub user_id: i64,
+    pub kelas_id: Option<i64>,
+    pub sesi_number: Option<i32>,
+    pub source_kind: Option<String>,
+    pub source_portal: String,
+    pub filename: String,
+    pub file_url: String,
+}
